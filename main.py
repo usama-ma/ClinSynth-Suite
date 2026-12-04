@@ -20,12 +20,13 @@ sys.path.insert(0, str(Path(__file__).parent.resolve()))
 
 from meddraft_ai.core.config import get_config
 from meddraft_ai.core.study_router import StudyRouter
-from meddraft_ai.core.thesis_state import ThesisStateManager
+from meddraft_ai.core.thesis_state import ThesisStateManager, load_university_profile
 from meddraft_ai.search.research_orchestrator import ResearchOrchestrator
 from meddraft_ai.extraction.pdf_reader import PDFReader
 from meddraft_ai.agents.specialists import (
     CoreWriterSpecialist,
     HumanizerSpecialist,
+    ObservationalStatsWriterSpecialist,
     ProofReaderSpecialist,
     SystematicReviewDiscussionSpecialist,
 )
@@ -36,7 +37,15 @@ from meddraft_ai.core.sr_discussion import (
     inventory_project,
     read_source_texts,
 )
+from meddraft_ai.validation.causal_linter import (
+    export_causal_lint_report,
+    lint_causal_language,
+)
 from meddraft_ai.validation.reference_validator import validate_references
+from meddraft_ai.validation.universal_fidelity import (
+    export_fidelity_report,
+    verify_universal_fidelity,
+)
 from meddraft_ai.export.pandoc_converter import convert_markdown_to_docx
 
 console = Console()
@@ -163,6 +172,93 @@ def verify_and_report_references(draft: str, report_path: Path) -> tuple[int, li
     _write_reference_report(report_path, citations, unverified)
     return len(citations), unverified
 
+
+def run_post_draft_quality_gates(
+    draft_text: str,
+    *,
+    study_router: StudyRouter,
+    out_path: Path,
+    project_path: Path | None = None,
+    stats_json: dict | None = None,
+    phase_label: str = "Phase 6: Universal Quality Gates",
+) -> dict:
+    """Execute Stage 5 quality gates (numeric fidelity, causal lint, live DOI/PMID).
+
+    Called either after proofreading (when ``--humanize`` is off) or strictly AFTER
+    ``HumanizerSpecialist.humanize()`` (when ``--humanize`` is on).
+    """
+    console.print(f"\n[bold blue]{phase_label}[/bold blue]")
+
+    fidelity_report = None
+    fidelity_passed = True
+    if (project_path and project_path.is_dir()) or stats_json is not None:
+        fidelity_report = verify_universal_fidelity(
+            draft_text,
+            project_dir=project_path,
+            study_type=study_router.spec.study_type,
+            stats_json=stats_json,
+            exclude_paths=[out_path],
+        )
+        export_fidelity_report(fidelity_report, out_path / "universal_fidelity_report.json")
+        fidelity_passed = fidelity_report.passed
+        console.print(
+            f"  Universal fidelity ({study_router.spec.study_type}): "
+            f"{'[green]PASS[/green]' if fidelity_passed else '[red]FAIL[/red]'} "
+            f"(unmatched={len(fidelity_report.unmatched_tokens)}, "
+            f"key_fact={len(fidelity_report.key_fact_violations)}, "
+            f"ref_flips={len(fidelity_report.reference_flips)})"
+        )
+
+    causal_report = None
+    causal_passed = True
+    if study_router.requires_causal_lint():
+        causal_report = lint_causal_language(
+            draft_text,
+            study_type=study_router.spec.study_type,
+            audit_dir=out_path,
+        )
+        if project_path and project_path.is_dir() and (project_path / "audit_exports").is_dir():
+            export_causal_lint_report(causal_report, project_path / "audit_exports")
+        causal_passed = causal_report.passed
+        console.print(
+            f"  Causal-language lint: "
+            f"{'[green]PASS[/green]' if causal_passed else '[red]FAIL[/red]'} "
+            f"(violations={len(causal_report.violations)}, "
+            f"skipped_safe={causal_report.skipped_safe_contexts})"
+        )
+
+    reference_report = out_path / "reference_verification_report.json"
+    verified_count, unverified_dois = verify_and_report_references(draft_text, reference_report)
+    console.print(
+        f"  Live references: [green]{verified_count}[/green] verified"
+        + (f", [bold red]{len(unverified_dois)} unverified DOI(s)[/bold red]" if unverified_dois else "")
+    )
+    if unverified_dois:
+        for doi in unverified_dois[:10]:
+            console.print(f"    [red]• {doi}[/red]")
+
+    passed = bool(fidelity_passed and causal_passed and not unverified_dois)
+    summary = {
+        "phase": phase_label,
+        "study_type": study_router.spec.study_type,
+        "passed": passed,
+        "fidelity_passed": fidelity_passed,
+        "causal_passed": causal_passed,
+        "verified_references_count": verified_count,
+        "unverified_dois": unverified_dois,
+        "unverified_dois_count": len(unverified_dois),
+        "fidelity_unmatched_count": len(fidelity_report.unmatched_tokens) if fidelity_report else 0,
+        "fidelity_key_fact_violations": len(fidelity_report.key_fact_violations) if fidelity_report else 0,
+        "fidelity_reference_flips": len(fidelity_report.reference_flips) if fidelity_report else 0,
+        "causal_violations_count": len(causal_report.violations) if causal_report else 0,
+    }
+    (out_path / "quality_gate_report.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return summary
+
+
 @click.command()
 @click.option("--topic", default="", help="The medical topic or research question to write about.")
 @click.option("--type", "manuscript_type", default="manuscript", type=click.Choice([
@@ -173,6 +269,7 @@ def verify_and_report_references(draft: str, report_path: Path) -> tuple[int, li
 @click.option("--sections", default="all", help="Comma-separated list of sections to generate, or 'all'.")
 @click.option("--chapter", default=None, help="Draft and checkpoint a single thesis chapter into thesis_state.json.")
 @click.option("--humanize", is_flag=True, default=False, help="Enable on-demand humanization pass (neutral humanizer_general.md by default unless overridden in study_spec.json).")
+@click.option("--strict-gates", is_flag=True, default=False, help="Fail with exit code 1 if Stage 5 post-humanization quality gates report violations.")
 @click.option("--search-depth", default=10, type=int, help="Number of studies per database to retrieve.")
 @click.option("--citation-style", default="Harvard", type=click.Choice(["Harvard", "Vancouver"]), help="Citation style.")
 @click.option("--output-dir", default="./outputs", help="Output directory path.")
@@ -198,6 +295,7 @@ def main(
     sections: str,
     chapter: str,
     humanize: bool,
+    strict_gates: bool,
     search_depth: int,
     citation_style: str,
     output_dir: str,
@@ -505,14 +603,32 @@ def main(
 
     # --- Step 3: Statistical Results Reporting (if data file provided) ---
     stats_narrative = ""
+    stats_json = None
     if data_file and Path(data_file).exists():
         console.print("\n[bold blue]Phase 3: APA Statistical Results Drafting[/bold blue]")
         try:
             with open(data_file, "r", encoding="utf-8") as f:
                 stats_json = json.load(f)
-            writer = MedicalWriterAgent()
-            stats_narrative = writer.write_report(stats_json, topic)
-            console.print("  Generated APA 7th statistical Results narrative.")
+            if isinstance(stats_json, dict) and (
+                study_router.spec.study_type == "cross-sectional"
+                or "table1" in stats_json
+                or "regressions" in stats_json
+            ):
+                obs_writer = ObservationalStatsWriterSpecialist(study_router=study_router)
+                meta_dir = (project_path / "meta") if (project_path and project_path.is_dir()) else None
+                obs_res = obs_writer.draft_results(stats_json, study_description=topic, meta_dir=meta_dir)
+                if obs_res["passed"] and obs_res["narrative"]:
+                    stats_narrative = f"{obs_res['tables_markdown']}\n\n{obs_res['narrative']}".strip()
+                    console.print("  Generated pre-validated observational Table 1 & regression Results narrative.")
+                elif not obs_res["validation"].get("passed", True):
+                    console.print("  [red]⚠ Observational stats JSON failed validation; skipping prose generation.[/red]")
+                elif obs_res["narrative"]:
+                    stats_narrative = f"{obs_res['tables_markdown']}\n\n{obs_res['narrative']}".strip()
+                    console.print("  [yellow]⚠ Observational narrative had suspected reference flips.[/yellow]")
+            else:
+                writer = MedicalWriterAgent()
+                stats_narrative = writer.write_report(stats_json, topic)
+                console.print("  Generated APA 7th statistical Results narrative.")
         except Exception as e:
             console.print(f"  ⚠️ Could not process data file: {e}")
 
@@ -522,6 +638,11 @@ def main(
         SystematicReviewDiscussionSpecialist(study_router=study_router)
         if sr_mode
         else CoreWriterSpecialist(study_router=study_router)
+    )
+    thesis_profile = (
+        load_university_profile(project_dir=project_path)
+        if thesis_state_mgr is not None
+        else None
     )
 
     manuscript_draft_parts = [f"# {topic.title()}\n"]
@@ -538,11 +659,12 @@ def main(
                 if study_router.is_web_search_allowed(sec)
                 else "Section-Level Search Lock active: draft strictly from local project/data evidence without external search results.\n"
             )
-            thesis_ctx = (
-                f"\n{thesis_state_mgr.to_prompt_context()}\n"
-                if thesis_state_mgr is not None
-                else ""
-            )
+            thesis_ctx_parts: list[str] = []
+            if thesis_profile is not None:
+                thesis_ctx_parts.append(thesis_profile.render_prompt_context(chapter or sec))
+            if thesis_state_mgr is not None:
+                thesis_ctx_parts.append(thesis_state_mgr.to_prompt_context())
+            thesis_ctx = ("\n" + "\n\n".join(thesis_ctx_parts) + "\n") if thesis_ctx_parts else ""
             prompt = (
                 f"Draft the '{sec}' section for a medical {study_router.spec.study_type} "
                 f"({study_router.spec.reporting_guideline}) on the topic: '{topic}'.\n"
@@ -628,37 +750,40 @@ def main(
         )
     full_draft = proofreader.execute(proof_prompt)
 
-    # --- Step 6: References Live Validation ---
-    console.print("\n[bold blue]Phase 6: Live Reference Verification[/bold blue]")
-    reference_report = out_path / "reference_verification_report.json"
-    verified_count, unverified_dois = verify_and_report_references(full_draft, reference_report)
-    console.print(f"  Verified [green]{verified_count}[/green] references via CrossRef & PubMed APIs.")
-    if unverified_dois:
-        console.print(
-            f"  [bold red]⚠ {len(unverified_dois)} DOI(s) could not be verified[/bold red] "
-            f"(report: {reference_report.name})"
-        )
-        for doi in unverified_dois[:10]:
-            console.print(f"    [red]• {doi}[/red]")
-
-    # --- Step 7: On-demand Humanization Pass ---
+    # --- Step 6 & 7: On-Demand Humanization + Hard Post-Humanization Quality Gate ---
+    # Stage 5 verification (universal numeric fidelity + causal lint + live DOI/PMID
+    # re-validation) always executes on the FINAL text — strictly AFTER --humanize
+    # when humanization is enabled.
     if humanize:
         console.print(
             f"\n[bold blue]Phase 7: On-Demand Humanization Pass ({study_router.spec.humanizer_profile})[/bold blue]"
         )
         humanizer = HumanizerSpecialist(study_router=study_router)
         full_draft = humanizer.humanize(full_draft)
-
-        # Humanization can alter citation formatting, so verify the final text.
-        verified_count, unverified_dois = verify_and_report_references(full_draft, reference_report)
-        console.print(
-            f"  Final draft reference check returned [green]{verified_count}[/] verified references."
+        gate_result = run_post_draft_quality_gates(
+            full_draft,
+            study_router=study_router,
+            out_path=out_path,
+            project_path=project_path,
+            stats_json=stats_json,
+            phase_label="Phase 7b: Post-Humanization Hard Quality Gate",
         )
-        if unverified_dois:
-            console.print(
-                f"  [bold red]⚠ {len(unverified_dois)} DOI(s) still unverified[/bold red] "
-                f"(report: {reference_report.name})"
-            )
+    else:
+        gate_result = run_post_draft_quality_gates(
+            full_draft,
+            study_router=study_router,
+            out_path=out_path,
+            project_path=project_path,
+            stats_json=stats_json,
+            phase_label="Phase 6: Universal Quality Gates",
+        )
+
+    if strict_gates and not gate_result["passed"]:
+        console.print(
+            "[bold red]Strict quality gate failure — inspect universal_fidelity_report.json, "
+            "causal_lint_report.json, and reference_verification_report.json before export.[/bold red]"
+        )
+        sys.exit(1)
 
     # --- Step 8: Document Export ---
     console.print("\n[bold blue]Phase 8: Exporting Output Documents[/bold blue]")

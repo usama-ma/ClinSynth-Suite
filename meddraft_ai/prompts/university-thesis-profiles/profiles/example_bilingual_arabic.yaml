@@ -1,0 +1,57 @@
+# Example bilingual profile: English thesis body with an additional Arabic
+# abstract. The Arabic abstract is drafted with arabic-mixed-rtl.md loaded so
+# mixed Arabic/Latin runs, statistics and citations keep the right direction.
+profile_id: example_bilingual_arabic
+institution: "Example Bilingual University (Faculty of Medicine)"
+degree_levels: ["Master's", "MD", "PhD"]
+citation_style: Vancouver
+language:
+  body: en
+  abstracts: [en, ar]
+  rtl_abstract_skill: arabic-mixed-rtl
+front_matter:
+  - Title page (English)
+  - Title page (Arabic)
+  - Supervisors' approval
+  - Acknowledgements
+  - Abstract (English)
+  - Table of contents
+  - List of tables
+  - List of figures
+  - List of abbreviations
+chapters:
+  - id: chapter_1
+    title: Introduction and Aim of the Work
+    tense: present
+    word_target: 2500
+  - id: chapter_2
+    title: Review of Literature
+    tense: present for established knowledge, past for specific studies
+    word_target: 9000
+  - id: chapter_3
+    title: Patients and Methods
+    tense: past
+    word_target: 4500
+  - id: chapter_4
+    title: Results
+    tense: past
+    word_target: 4500
+  - id: chapter_5
+    title: Discussion, Conclusions and Recommendations
+    tense: present for interpretation, past for own findings
+    word_target: 6000
+back_matter:
+  - References
+  - Appendices
+  - Arabic summary (الملخص العربي)
+formatting:
+  font: Times New Roman
+  arabic_font: Simplified Arabic
+  font_size_pt: 12
+  line_spacing: 1.5
+  margins_cm: {top: 2.5, bottom: 2.5, left: 3.0, right: 2.5}
+  page_numbering: "Roman numerals for front matter, Arabic numerals from Chapter 1"
+rules:
+  - The Arabic summary mirrors the English abstract's structure (background, aim, methods, results, conclusion) and reports identical numbers.
+  - Keep statistics, p-values, drug names and gene symbols in Latin script inside Arabic text, each in its own isolated Latin run, and keep every citation as a single atomic LTR run (see arabic-mixed-rtl.md).
+  - Number tables and figures consecutively across the whole thesis.

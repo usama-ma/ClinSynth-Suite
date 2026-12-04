@@ -67,6 +67,18 @@ REGISTERED_PROMPT_SUBDIRS: List[str] = [
     "amstar2-robis-appraisal",
     "discordance-writer",
     "grade-sof-writer",
+    # Stage 4 design-specific drafting packs (IDs referenced in study_router.py)
+    "observational-stats-writer",
+    "prisma-scr-gap-map",
+    "prior-umbrella",
+    "sanra-narrative",
+    "university-thesis-profiles",
+    "thesis-consistency-keeper",
+    "strobe-cherries-auditor",
+    "prisma-p-auditor",
+    "viva-examiner",
+    # Stage 5 quality gates
+    "causal-language-linter",
 ]
 
 # Skill name → trigger phrases used by match_skill_for_task() for automatic
@@ -180,6 +192,53 @@ AUTO_ROUTE_KEYWORDS: Dict[str, List[str]] = {
         "create slides",
         "presentation slides",
         "conference slides",
+    ],
+    # Stage 4 / Stage 5 design-specific packs (distinctive, design-specific
+    # phrases, so the >= 2-signal threshold is met only by on-topic tasks).
+    "viva-examiner": [
+        "viva",
+        "viva voce",
+        "defense questions",
+        "defence questions",
+        "mock examiner",
+        "examiner questions",
+    ],
+    "strobe-cherries-auditor": [
+        "strobe",
+        "cherries",
+        "web-based survey",
+        "online survey",
+        "kap survey",
+        "cronbach",
+    ],
+    "prisma-p-auditor": [
+        "prisma-p",
+        "review protocol",
+        "prospero",
+        "protocol registration",
+    ],
+    "prisma-scr-gap-map": [
+        "prisma-scr",
+        "scoping review",
+        "evidence gap map",
+        "evidence-gap matrix",
+        "population concept context",
+    ],
+    "prior-umbrella": [
+        "umbrella review",
+        "overview of reviews",
+        "prior statement",
+        "corrected covered area",
+    ],
+    "sanra-narrative": [
+        "sanra",
+        "narrative review",
+        "thematic synthesis",
+    ],
+    "causal-language-linter": [
+        "causal language",
+        "causal claims",
+        "associational language",
     ],
     # Nature Paper Skills triggers (single source of truth in nature_integration).
     **_NATURE_TRIGGERS,

@@ -18,7 +18,15 @@ from .study_router import (
     normalize_section_name,
     normalize_study_type,
 )
-from .thesis_state import ThesisState, ThesisStateManager
+from .project_scaffold import scaffold_project
+from .thesis_state import (
+    ThesisState,
+    ThesisStateManager,
+    UniversityProfile,
+    list_shipped_university_profiles,
+    load_university_profile,
+    resolve_university_profile_path,
+)
 
 __all__ = [
     "get_config",
@@ -35,6 +43,11 @@ __all__ = [
     "StudySpec",
     "normalize_section_name",
     "normalize_study_type",
+    "scaffold_project",
     "ThesisState",
     "ThesisStateManager",
+    "UniversityProfile",
+    "list_shipped_university_profiles",
+    "load_university_profile",
+    "resolve_university_profile_path",
 ]

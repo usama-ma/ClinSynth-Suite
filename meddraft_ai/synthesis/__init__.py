@@ -30,6 +30,23 @@ from .grade_engine import (
     score_grade_publication_bias,
     score_grade_risk_of_bias,
 )
+from .observational_stats import (
+    ADJUSTED_RATIO_MEASURES,
+    DIFFERENCE_MEASURES,
+    RATIO_MEASURES,
+    VIF_ERROR_THRESHOLD,
+    VIF_WARN_THRESHOLD,
+    ObservationalStatsReport,
+    StatsFinding,
+    detect_reference_flips,
+    export_observational_tables,
+    format_p_value,
+    format_regression_markdown,
+    format_table1_markdown,
+    load_stats_json,
+    render_stats_markdown,
+    validate_observational_stats,
+)
 
 __all__ = [
     "CCAAnalysisResult",
@@ -58,4 +75,19 @@ __all__ = [
     "score_grade_observational_upgrades",
     "score_grade_publication_bias",
     "score_grade_risk_of_bias",
+    "ADJUSTED_RATIO_MEASURES",
+    "DIFFERENCE_MEASURES",
+    "RATIO_MEASURES",
+    "VIF_ERROR_THRESHOLD",
+    "VIF_WARN_THRESHOLD",
+    "ObservationalStatsReport",
+    "StatsFinding",
+    "detect_reference_flips",
+    "export_observational_tables",
+    "format_p_value",
+    "format_regression_markdown",
+    "format_table1_markdown",
+    "load_stats_json",
+    "render_stats_markdown",
+    "validate_observational_stats",
 ]

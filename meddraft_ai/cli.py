@@ -289,6 +289,52 @@ def build_parser() -> argparse.ArgumentParser:
     grade_parser.add_argument("--input-json", required=True, help="JSON file containing outcome dict or list of outcome inputs.")
     grade_parser.add_argument("--draft-footnotes", action="store_true", help="Draft Summary of Findings footnotes via WRITING_MODEL.")
 
+    # Project scaffold CLI
+    init_parser = sub.add_parser("init-project", help="Scaffold a ClinSynth-Suite project workspace for any of the 6 study formats.")
+    init_parser.add_argument("project_dir", help="Target project directory path.")
+    init_parser.add_argument("--type", required=True, help="Study format (systematic, umbrella, scoping, narrative, cross-sectional, thesis).")
+    init_parser.add_argument("--title", default="", help="Optional study/thesis title.")
+    init_parser.add_argument("--profile", default="default_academic", help="University thesis profile name or YAML path (for --type thesis).")
+    init_parser.add_argument("--force", action="store_true", help="Overwrite existing starter files.")
+
+    # Stage 5: Causal-language linter
+    causal_parser = sub.add_parser("lint-causal", help="Scan an observational/cross-sectional draft for accidental causal claims.")
+    causal_parser.add_argument("--draft", required=True, help="Path to Markdown/text draft file.")
+    causal_parser.add_argument("--study-type", default=None, help="Study format (defaults from study_spec.json or cross-sectional).")
+    causal_parser.add_argument("--project-dir", default=None, help="Optional project directory containing study_spec.json / audit_exports/.")
+    causal_parser.add_argument("--audit-dir", default=None, help="Target audit_exports directory for JSON/CSV report.")
+    causal_parser.add_argument("--suggest-rewrites", action="store_true", help="Ask WRITING_MODEL for associational rewrites of flagged sentences.")
+    causal_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
+    # Stage 5: Universal numeric & key-fact fidelity gate
+    fid_parser = sub.add_parser("verify-fidelity", help="Run universal numeric & key-fact fidelity verification against locked project sources.")
+    fid_parser.add_argument("--draft", required=True, help="Path to drafted manuscript or chapter Markdown file.")
+    fid_parser.add_argument("--project-dir", default=None, help="Project directory containing meta/, thesis_state.json, and study_spec.json.")
+    fid_parser.add_argument("--study-type", default=None, help="Override study type.")
+    fid_parser.add_argument("--source", action="append", default=[], help="Extra evidence file or directory (repeatable).")
+    fid_parser.add_argument("--data-file", default=None, help="Optional observational stats JSON file.")
+    fid_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    fid_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
+    # Stage 5: Pandoc + .bib citation exporter
+    bib_parser = sub.add_parser("export-bib", help="Export citation-key-preserved Markdown, verified .bib, and optional Pandoc --citeproc DOCX.")
+    bib_parser.add_argument("--draft", required=True, help="Draft Markdown file (preserves [@AuthorYear] citation keys).")
+    bib_parser.add_argument("--out-dir", required=True, help="Output directory for .md, .bib, and .docx.")
+    bib_parser.add_argument("--db", default=None, help="Optional Stage 0 screening.db path.")
+    bib_parser.add_argument("--zotero-bib", default=None, help="Optional Zotero .bib export path.")
+    bib_parser.add_argument("--ref-report", default=None, help="Optional reference_verification_report.json path.")
+    bib_parser.add_argument("--csl", default=None, help="Optional CSL stylesheet path (APA, Vancouver, AMA, Nature).")
+    bib_parser.add_argument("--all-unique", action="store_true", help="Include all non-duplicate screening.db records instead of INCLUDED only.")
+    bib_parser.add_argument("--no-docx", action="store_true", help="Write Markdown and .bib only without DOCX compilation.")
+
+    # Stage 4/5: Viva voce thesis defense examiner
+    viva_parser = sub.add_parser("viva-check", help="Audit thesis consistency/gaps and optionally generate viva voce defense questions.")
+    viva_parser.add_argument("--project-dir", required=True, help="Thesis project directory containing thesis_state.json and chapters.")
+    viva_parser.add_argument("--chapters", nargs="*", default=None, help="Optional explicit chapter Markdown paths.")
+    viva_parser.add_argument("--questions", type=int, default=15, help="Target number of examiner questions (default 15).")
+    viva_parser.add_argument("--out", default=None, help="Optional output file path for viva dossier/report.")
+    viva_parser.add_argument("--deterministic-only", action="store_true", help="Run deterministic dossier checks only without calling WRITING_MODEL.")
+
     return parser
 
 
@@ -792,6 +838,159 @@ def _run_sr(args: argparse.Namespace) -> int:
         return 1
 
 
+def _run_init_project(args: argparse.Namespace) -> int:
+    from meddraft_ai.core.project_scaffold import scaffold_project
+
+    try:
+        res = scaffold_project(
+            args.project_dir,
+            args.type,
+            title=args.title,
+            profile_name=args.profile,
+            force=args.force,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_lint_causal(args: argparse.Namespace) -> int:
+    from meddraft_ai.core.study_router import StudyRouter
+    from meddraft_ai.validation.causal_linter import lint_causal_language
+
+    try:
+        draft_text = Path(args.draft).read_text(encoding="utf-8-sig")
+        study_type = args.study_type
+        if not study_type and args.project_dir:
+            study_type = StudyRouter.from_project_dir(args.project_dir, fallback_type="cross-sectional").spec.study_type
+        audit_dir = args.audit_dir
+        if not audit_dir and args.project_dir:
+            audit_dir = str(Path(args.project_dir) / "audit_exports")
+        report = lint_causal_language(
+            draft_text,
+            study_type=study_type or "cross-sectional",
+            suggest_rewrites=args.suggest_rewrites,
+            audit_dir=audit_dir,
+        )
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(report.to_markdown())
+        return 0 if report.passed else 1
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_verify_fidelity(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.universal_fidelity import (
+        export_fidelity_report,
+        verify_universal_fidelity,
+    )
+
+    try:
+        draft_path = Path(args.draft)
+        draft_text = draft_path.read_text(encoding="utf-8-sig")
+        stats_json = None
+        if args.data_file:
+            stats_json = json.loads(Path(args.data_file).read_text(encoding="utf-8-sig"))
+        report = verify_universal_fidelity(
+            draft_text,
+            project_dir=args.project_dir,
+            study_type=args.study_type,
+            extra_sources=args.source or None,
+            stats_json=stats_json,
+            exclude_paths=[draft_path],
+        )
+        if args.out:
+            export_fidelity_report(report, args.out)
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(report.to_markdown())
+        return 0 if report.passed else 1
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_export_bib(args: argparse.Namespace) -> int:
+    from meddraft_ai.export.pandoc_bib_exporter import export_manuscript_with_bib
+
+    try:
+        res = export_manuscript_with_bib(
+            args.draft,
+            args.out_dir,
+            db_path=args.db,
+            zotero_bib=args.zotero_bib,
+            reference_report=args.ref_report,
+            csl_path=args.csl,
+            include_all_unique=args.all_unique,
+            compile_docx=not args.no_docx,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_viva_check(args: argparse.Namespace) -> int:
+    from meddraft_ai.agents.specialists import VivaExaminerSpecialist
+    from meddraft_ai.core.study_router import StudyRouter
+
+    try:
+        router = StudyRouter.from_project_dir(args.project_dir, fallback_type="thesis")
+        examiner = VivaExaminerSpecialist(study_router=router)
+        res = examiner.examine(
+            args.project_dir,
+            chapter_files=args.chapters or None,
+            num_questions=args.questions,
+            invoke_llm=not args.deterministic_only,
+        )
+        out_payload = {
+            "success": True,
+            "project_dir": res["project_dir"],
+            "profile_id": res["profile_id"],
+            "chapter_count": res["chapter_count"],
+            "consistency_warnings": res["consistency_warnings"],
+            "structural_gaps": res["structural_gaps"],
+            "examiner_report": res["examiner_report"],
+        }
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.suffix.lower() == ".json":
+                out_path.write_text(json.dumps(out_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            else:
+                lines = [
+                    f"# Viva Voce Dossier ({res['profile_id']})",
+                    "",
+                    f"- Chapters scanned: {res['chapter_count']}",
+                    f"- Consistency warnings: {len(res['consistency_warnings'])}",
+                    f"- Structural gaps: {len(res['structural_gaps'])}",
+                    "",
+                ]
+                if res["consistency_warnings"]:
+                    lines.append("## Consistency Warnings")
+                    lines.extend(f"- {w}" for w in res["consistency_warnings"])
+                    lines.append("")
+                if res["structural_gaps"]:
+                    lines.append("## Structural Gaps")
+                    lines.extend(f"- {g}" for g in res["structural_gaps"])
+                    lines.append("")
+                if res["examiner_report"]:
+                    lines.append(res["examiner_report"])
+                out_path.write_text("\n".join(lines), encoding="utf-8")
+        print(json.dumps(out_payload, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
 def _configure_utf8_output() -> None:
     """Prevent UnicodeEncodeError on Windows consoles (image titles can contain emoji)."""
     for stream in (sys.stdout, sys.stderr):
@@ -822,6 +1021,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_cca(args)
     if args.command == "grade":
         return _run_grade(args)
+    if args.command == "init-project":
+        return _run_init_project(args)
+    if args.command == "lint-causal":
+        return _run_lint_causal(args)
+    if args.command == "verify-fidelity":
+        return _run_verify_fidelity(args)
+    if args.command == "export-bib":
+        return _run_export_bib(args)
+    if args.command == "viva-check":
+        return _run_viva_check(args)
 
     if args.command != "refs":
         print(
@@ -829,7 +1038,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {
                     "error": (
                         "Unknown command. Use 'refs', 'sr', 'screen', 'sync-overrides', "
-                        "'extract-template', 'appraise', 'cca', or 'grade'."
+                        "'extract-template', 'appraise', 'cca', 'grade', 'init-project', "
+                        "'lint-causal', 'verify-fidelity', 'export-bib', or 'viva-check'."
                     )
                 },
                 indent=2,

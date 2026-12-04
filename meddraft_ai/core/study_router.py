@@ -113,46 +113,81 @@ POSITIVE_SKILLS_BY_TYPE: dict[str, tuple[str, ...]] = {
         "stats-reporting-audit",
         "citation-integrity",
         "scientific-prose-style",
+        "prisma-p-auditor",
     ),
     "umbrella": (
+        "prior-umbrella",
         "systematic-review-discussion",
         "grade",
         "claim-source-verification",
         "stats-reporting-audit",
         "citation-integrity",
         "scientific-prose-style",
+        "prisma-p-auditor",
     ),
     "scoping": (
+        "prisma-scr-gap-map",
         "review-article-architecture",
         "citation-integrity",
         "claim-source-verification",
         "scientific-prose-style",
+        "prisma-p-auditor",
     ),
     "narrative": (
+        "sanra-narrative",
         "review-article-architecture",
         "citation-integrity",
         "academic-search-agent",
         "scientific-prose-style",
     ),
     "cross-sectional": (
+        "observational-stats-writer",
         "stats-reporting-audit",
         "results-analysis",
         "claim-source-verification",
         "citation-integrity",
         "scientific-prose-style",
+        "strobe-cherries-auditor",
+        "causal-language-linter",
     ),
     "thesis": (
+        "university-thesis-profiles",
+        "thesis-consistency-keeper",
         "thesis-discussion-writer",
         "citation-integrity",
         "stats-reporting-audit",
         "claim-source-verification",
         "scientific-prose-style",
+        "viva-examiner",
     ),
 }
 
+# Thesis-only packs: blocked in every non-thesis design unless explicitly enabled.
+_THESIS_ONLY_PACKS: frozenset[str] = frozenset(
+    {"university-thesis-profiles", "thesis-consistency-keeper", "viva-examiner"}
+)
+
 NEGATIVE_SKILLS_BY_TYPE: dict[str, frozenset[str]] = {
-    "systematic": frozenset({"thesis_guide", "thesis-master-guide", "thesis-discussion-writer"}),
-    "umbrella": frozenset({"thesis_guide", "thesis-master-guide", "thesis-discussion-writer"}),
+    "systematic": frozenset(
+        {
+            "thesis_guide",
+            "thesis-master-guide",
+            "thesis-discussion-writer",
+            "prisma-scr-gap-map",
+            "sanra-narrative",
+        }
+    )
+    | _THESIS_ONLY_PACKS,
+    "umbrella": frozenset(
+        {
+            "thesis_guide",
+            "thesis-master-guide",
+            "thesis-discussion-writer",
+            "prisma-scr-gap-map",
+            "sanra-narrative",
+        }
+    )
+    | _THESIS_ONLY_PACKS,
     "scoping": frozenset(
         {
             "systematic-review-discussion",
@@ -160,8 +195,11 @@ NEGATIVE_SKILLS_BY_TYPE: dict[str, frozenset[str]] = {
             "thesis_guide",
             "thesis-master-guide",
             "thesis-discussion-writer",
+            "prior-umbrella",
+            "sanra-narrative",
         }
-    ),
+    )
+    | _THESIS_ONLY_PACKS,
     "narrative": frozenset(
         {
             "systematic-review-discussion",
@@ -169,8 +207,11 @@ NEGATIVE_SKILLS_BY_TYPE: dict[str, frozenset[str]] = {
             "thesis_guide",
             "thesis-master-guide",
             "thesis-discussion-writer",
+            "prior-umbrella",
+            "prisma-scr-gap-map",
         }
-    ),
+    )
+    | _THESIS_ONLY_PACKS,
     "cross-sectional": frozenset(
         {
             "systematic-review-discussion",
@@ -178,8 +219,12 @@ NEGATIVE_SKILLS_BY_TYPE: dict[str, frozenset[str]] = {
             "thesis_guide",
             "thesis-master-guide",
             "thesis-discussion-writer",
+            "prior-umbrella",
+            "prisma-scr-gap-map",
+            "sanra-narrative",
         }
-    ),
+    )
+    | _THESIS_ONLY_PACKS,
     "thesis": frozenset(
         {
             "thesis_guide",
@@ -188,6 +233,43 @@ NEGATIVE_SKILLS_BY_TYPE: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+# Stage 4 primary drafting pack(s) per design, in load-priority order.
+DESIGN_DRAFTING_PACKS: dict[str, tuple[str, ...]] = {
+    "systematic": ("systematic-review-discussion",),
+    "umbrella": ("prior-umbrella",),
+    "scoping": ("prisma-scr-gap-map",),
+    "narrative": ("sanra-narrative",),
+    "cross-sectional": ("observational-stats-writer",),
+    "thesis": ("university-thesis-profiles", "thesis-consistency-keeper"),
+}
+
+# Stage 4/5 reporting-guideline auditors per design.
+DESIGN_AUDITOR_PACKS: dict[str, tuple[str, ...]] = {
+    "systematic": ("prisma-p-auditor",),
+    "umbrella": ("prisma-p-auditor",),
+    "scoping": ("prisma-p-auditor",),
+    "narrative": ("sanra-narrative",),
+    "cross-sectional": ("strobe-cherries-auditor",),
+    "thesis": ("viva-examiner",),
+}
+
+# ``study_spec.json`` ``design`` values (thesis or other types) that make a
+# project observational, so the causal-language linter must run.
+OBSERVATIONAL_DESIGN_HINTS: frozenset[str] = frozenset(
+    {
+        "cross-sectional",
+        "cross_sectional",
+        "observational",
+        "cohort",
+        "case-control",
+        "case_control",
+        "survey",
+        "kap",
+        "ecological",
+        "registry",
+    }
+)
 
 _SEARCH_ALLOWED_SECTIONS_STRUCTURED: frozenset[str] = frozenset({"introduction", "discussion"})
 _SEARCH_LOCKED_SECTIONS_STRUCTURED: frozenset[str] = frozenset(
@@ -451,3 +533,27 @@ class StudyRouter:
             else:
                 locked.append(sec)
         return allowed, locked
+
+    def get_design_drafting_packs(self) -> list[str]:
+        """Return Stage 4 primary drafting prompt pack IDs allowed for this study type."""
+        candidates = DESIGN_DRAFTING_PACKS.get(self.spec.study_type, ())
+        return [pack for pack in candidates if self.is_skill_allowed(pack)]
+
+    def get_design_auditor_packs(self) -> list[str]:
+        """Return Stage 4/5 reporting-guideline auditor pack IDs allowed for this study type."""
+        candidates = DESIGN_AUDITOR_PACKS.get(self.spec.study_type, ())
+        return [pack for pack in candidates if self.is_skill_allowed(pack)]
+
+    def requires_causal_lint(self) -> bool:
+        """Return True when the deterministic causal-language linter must enforce associational prose."""
+        if "causal-language-linter" in self._explicit_blocked:
+            return False
+        if self.spec.study_type == "cross-sectional":
+            return True
+        design_hint = str(
+            self.spec.extra.get("design")
+            or self.spec.extra.get("study_design")
+            or ""
+        ).strip().lower()
+        return design_hint in OBSERVATIONAL_DESIGN_HINTS
+

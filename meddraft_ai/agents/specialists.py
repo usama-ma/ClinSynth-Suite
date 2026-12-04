@@ -2,6 +2,7 @@ import sys
 import re
 import logging
 from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 from meddraft_ai.core.config import get_config
 from meddraft_ai.core.skill_registry import SkillRegistry
@@ -206,7 +207,7 @@ class BaseSpecialist:
 
 class CoreWriterSpecialist(BaseSpecialist):
     def __init__(self, study_router=None):
-        super().__init__("CORE_WRITER", [
+        folder_keywords = [
             "agent_instructions",
             "sciwrite",
             "academic_research_skills",
@@ -221,7 +222,22 @@ class CoreWriterSpecialist(BaseSpecialist):
             "review-article-architecture/SKILL.md",
             "paper-bootstrap/SKILL.md",
             "draft-marker-discipline/SKILL.md",
-        ], study_router=study_router, default_stage="writing")
+        ]
+        priority_keywords: list[str] = []
+        if study_router is not None and hasattr(study_router, "get_design_drafting_packs"):
+            for pack in study_router.get_design_drafting_packs():
+                frag = f"{pack}/SKILL.md"
+                if frag not in folder_keywords:
+                    folder_keywords.insert(0, frag)
+                if frag not in priority_keywords:
+                    priority_keywords.append(frag)
+        super().__init__(
+            "CORE_WRITER",
+            folder_keywords,
+            priority_keywords=priority_keywords,
+            study_router=study_router,
+            default_stage="writing",
+        )
 
 
 class HumanizerSpecialist(BaseSpecialist):
@@ -408,3 +424,325 @@ class SecondaryCitationSpecialist(BaseSpecialist):
             f"PRE-EXTRACTED DUAL CITATIONS:\n{markdown}\n\n"
             f"SOURCE TEXT:\n{excerpt_or_pdf_text[:6000]}"
         )
+
+
+class ObservationalStatsWriterSpecialist(BaseSpecialist):
+    """APA 7th Results writer for cross-sectional/observational Table 1 & regression JSON.
+
+    Validates stats and renders Markdown tables deterministically in Python first;
+    aborts without calling the LLM if blocking validation errors are detected, and
+    checks finished prose for reciprocal reference-category flips.
+    """
+
+    def __init__(self, study_router=None):
+        super().__init__(
+            "OBSERVATIONAL_STATS_WRITER",
+            [
+                "observational-stats-writer/SKILL.md",
+                "apa_reporting",
+                "stats-reporting-audit/SKILL.md",
+            ],
+            priority_keywords=["observational-stats-writer/SKILL.md"],
+            study_router=study_router,
+            default_stage="results",
+        )
+
+    def draft_results(
+        self,
+        stats: Mapping[str, Any],
+        study_description: str = "",
+        meta_dir: Path | str | None = None,
+        check_flips: bool = True,
+    ) -> dict[str, Any]:
+        from meddraft_ai.synthesis.observational_stats import (
+            detect_reference_flips,
+            export_observational_tables,
+            render_stats_markdown,
+            validate_observational_stats,
+        )
+
+        report = validate_observational_stats(stats)
+        tables_md = render_stats_markdown(stats) if report.passed or stats.get("table1") or stats.get("regressions") else ""
+        if meta_dir is not None:
+            export_observational_tables(stats, meta_dir)
+
+        if not report.passed:
+            return {
+                "passed": False,
+                "validation": report.to_dict(),
+                "tables_markdown": tables_md,
+                "narrative": "",
+                "reference_flips": [],
+            }
+
+        warnings_block = (
+            "\n".join(f"- [{w.code}] {w.location}: {w.message}" for w in report.warnings)
+            or "None."
+        )
+        prompt = (
+            "Apply the observational-stats-writer skill workflow.\n"
+            f"Study description: {study_description or 'Cross-sectional / observational study'}\n\n"
+            f"PRE-VALIDATED MARKDOWN TABLES (copy values verbatim; never invert or recalculate):\n"
+            f"{tables_md}\n\n"
+            f"VALIDATION WARNINGS:\n{warnings_block}\n\n"
+            "Draft the APA 7th Results narrative (Participant characteristics, Univariable associations, "
+            "Multivariable model) preserving every reference category and numeric token."
+        )
+        narrative = self.execute(prompt)
+        flips = detect_reference_flips(narrative, stats) if check_flips else []
+        return {
+            "passed": len(flips) == 0,
+            "validation": report.to_dict(),
+            "tables_markdown": tables_md,
+            "narrative": narrative,
+            "reference_flips": flips,
+        }
+
+
+class ThesisConsistencyKeeperSpecialist(BaseSpecialist):
+    """Cross-chapter thesis continuity specialist wired to ``ThesisStateManager`` and YAML profiles."""
+
+    def __init__(
+        self,
+        project_dir: Path | str,
+        profile_name: str | None = None,
+        study_router=None,
+        thesis_title: str = "",
+    ):
+        from meddraft_ai.core.thesis_state import ThesisStateManager, load_university_profile
+
+        self.project_dir = Path(project_dir)
+        self.state_manager = ThesisStateManager(self.project_dir, thesis_title=thesis_title)
+        self.profile = load_university_profile(profile_name, project_dir=self.project_dir)
+
+        folder_keywords = [
+            "thesis-consistency-keeper/SKILL.md",
+            "university-thesis-profiles/SKILL.md",
+            "thesis-discussion-writer/SKILL.md",
+        ]
+        if self.profile.requires_arabic_rtl():
+            folder_keywords.append("arabic-mixed-rtl")
+
+        super().__init__(
+            "THESIS_CONSISTENCY_KEEPER",
+            folder_keywords,
+            priority_keywords=[
+                "thesis-consistency-keeper/SKILL.md",
+                "university-thesis-profiles/SKILL.md",
+            ],
+            study_router=study_router,
+            default_stage="writing",
+        )
+
+    def build_chapter_context(self, chapter_name: str) -> str:
+        return (
+            f"{self.profile.render_prompt_context(chapter_name)}\n\n"
+            f"{self.state_manager.to_prompt_context()}"
+        )
+
+    def check_and_checkpoint(
+        self,
+        chapter_name: str,
+        text: str,
+        file_path: Path | str | None = None,
+        status: str = "drafted",
+    ) -> dict[str, Any]:
+        warnings = self.state_manager.check_consistency(chapter_name, text)
+        checkpoint = self.state_manager.checkpoint_chapter(
+            chapter_name,
+            text,
+            file_path=file_path,
+            status=status,
+        )
+        return {
+            "chapter": chapter_name,
+            "warnings": warnings,
+            "checkpoint": checkpoint,
+            "state_path": str(self.state_manager.state_path),
+        }
+
+    def draft_chapter(
+        self,
+        chapter_name: str,
+        prompt_body: str,
+        file_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        context_block = self.build_chapter_context(chapter_name)
+        full_prompt = (
+            f"Draft thesis chapter '{chapter_name}' while preserving all locked thesis state "
+            f"and institutional profile rules.\n\n{context_block}\n\nTASK:\n{prompt_body}"
+        )
+        text = self.execute(full_prompt)
+        res = self.check_and_checkpoint(chapter_name, text, file_path=file_path)
+        return {
+            "chapter": chapter_name,
+            "text": text,
+            "warnings": res["warnings"],
+            "checkpoint": res["checkpoint"],
+            "state_path": res["state_path"],
+        }
+
+
+class DesignAuditorSpecialist(BaseSpecialist):
+    """Reporting-guideline auditor specialist (e.g. ``strobe-cherries-auditor``, ``prisma-p-auditor``)."""
+
+    def __init__(self, auditor_pack: str, study_router=None):
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "", (auditor_pack or "").strip())
+        if not cleaned:
+            raise ValueError("auditor_pack must be a non-empty prompt pack identifier.")
+        self.auditor_pack = cleaned
+        frag = f"{cleaned}/SKILL.md"
+        tag = cleaned.upper().replace("-", "_")
+        super().__init__(
+            f"DESIGN_AUDITOR_{tag}",
+            [frag, "claim-source-verification/SKILL.md", "stats-reporting-audit/SKILL.md"],
+            priority_keywords=[frag],
+            study_router=study_router,
+            default_stage="audit",
+        )
+
+    def audit_draft(self, draft_text: str, study_context: str = "") -> str:
+        prompt = (
+            f"Apply the {self.auditor_pack} checklist rigorously to the manuscript/protocol below.\n"
+            + (f"\nSTUDY CONTEXT:\n{study_context}\n" if study_context else "")
+            + f"\nDRAFT:\n\n{draft_text}"
+        )
+        return self.execute(prompt)
+
+
+class VivaExaminerSpecialist(BaseSpecialist):
+    """Thesis defense examiner combining referee critique and grounded rebuttal answers."""
+
+    def __init__(self, study_router=None):
+        super().__init__(
+            "VIVA_EXAMINER",
+            [
+                "viva-examiner/SKILL.md",
+                "paper-reviewer/SKILL.md",
+                "rebuttal-response/SKILL.md",
+            ],
+            priority_keywords=["viva-examiner/SKILL.md"],
+            study_router=study_router,
+            default_stage="audit",
+        )
+
+    def build_dossier(
+        self,
+        project_dir: Path | str,
+        chapter_files: Sequence[Path | str] | None = None,
+    ) -> dict[str, Any]:
+        from meddraft_ai.core.thesis_state import ThesisStateManager, load_university_profile
+
+        proj = Path(project_dir)
+        mgr = ThesisStateManager(proj)
+        profile = load_university_profile(project_dir=proj)
+
+        discovered: list[tuple[str, Path]] = []
+        if chapter_files:
+            for item in chapter_files:
+                p = Path(item)
+                if p.is_file():
+                    discovered.append((p.stem, p))
+        else:
+            seen_paths: set[Path] = set()
+            for cname, meta in mgr.state.chapters.items():
+                fp = meta.get("file_path")
+                if fp:
+                    p = Path(fp)
+                    if p.is_file() and p.resolve() not in seen_paths:
+                        discovered.append((cname, p))
+                        seen_paths.add(p.resolve())
+            if proj.is_dir():
+                for p in sorted(proj.rglob("*.md")):
+                    if "audit_exports" in p.parts or p.name.lower() == "readme.md":
+                        continue
+                    if p.resolve() not in seen_paths:
+                        discovered.append((p.stem, p))
+                        seen_paths.add(p.resolve())
+
+        chapters_info: list[dict[str, Any]] = []
+        consistency_warnings: list[str] = []
+        for label, path in discovered:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            warnings = mgr.check_consistency(label, text)
+            consistency_warnings.extend(warnings)
+            chapters_info.append(
+                {
+                    "label": label,
+                    "path": str(path),
+                    "word_count": len(re.findall(r"\b\w+\b", text)),
+                    "excerpt": text[:4000],
+                    "warnings": warnings,
+                }
+            )
+
+        structural_gaps: list[str] = []
+        if not mgr.state.locked_objectives:
+            structural_gaps.append("No locked_objectives recorded in thesis_state.json.")
+        if not mgr.state.operational_definitions:
+            structural_gaps.append("No operational_definitions recorded in thesis_state.json.")
+        if not mgr.state.sample_counts:
+            structural_gaps.append("No sample_counts recorded in thesis_state.json.")
+
+        present_keys = {
+            re.sub(r"[^a-z0-9]+", "", str(k).lower())
+            for k in list(mgr.state.chapters.keys()) + [c["label"] for c in chapters_info]
+        }
+        for spec in profile.chapters:
+            cid = re.sub(r"[^a-z0-9]+", "", str(spec.get("id") or "").lower())
+            ctitle = re.sub(r"[^a-z0-9]+", "", str(spec.get("title") or "").lower())
+            matched = any(
+                (cid and (cid in pk or pk in cid)) or (ctitle and (ctitle in pk or pk in ctitle))
+                for pk in present_keys
+                if pk
+            )
+            if not matched:
+                structural_gaps.append(
+                    f"Missing or uncheckpointed chapter: {spec.get('id')} ({spec.get('title')})."
+                )
+
+        return {
+            "project_dir": str(proj),
+            "thesis_title": mgr.state.thesis_title,
+            "profile_id": profile.profile_id,
+            "chapter_count": len(chapters_info),
+            "chapters": chapters_info,
+            "consistency_warnings": consistency_warnings,
+            "structural_gaps": structural_gaps,
+            "state_snapshot": mgr.state.to_dict(),
+            "state_prompt_context": mgr.to_prompt_context(),
+        }
+
+    def examine(
+        self,
+        project_dir: Path | str,
+        chapter_files: Sequence[Path | str] | None = None,
+        num_questions: int = 15,
+        invoke_llm: bool = True,
+    ) -> dict[str, Any]:
+        dossier = self.build_dossier(project_dir, chapter_files=chapter_files)
+        if not invoke_llm:
+            return {**dossier, "examiner_report": ""}
+
+        warnings_txt = "\n".join(f"- {w}" for w in dossier["consistency_warnings"]) or "None."
+        gaps_txt = "\n".join(f"- {g}" for g in dossier["structural_gaps"]) or "None."
+
+        excerpt_blocks: list[str] = []
+        budget = 28000
+        for ch in dossier["chapters"]:
+            if budget <= 0:
+                break
+            chunk = str(ch.get("excerpt") or "")[: min(3500, budget)]
+            excerpt_blocks.append(f"### CHAPTER: {ch['label']} ({ch['word_count']} words)\n{chunk}")
+            budget -= len(chunk)
+
+        prompt = (
+            f"Conduct a rigorous viva voce examination and generate {num_questions} likely defense questions "
+            f"(including at least 3 Hostile questions) with grounded model answers.\n\n"
+            f"{dossier['state_prompt_context']}\n\n"
+            f"DETERMINISTIC CONSISTENCY WARNINGS:\n{warnings_txt}\n\n"
+            f"STRUCTURAL GAPS:\n{gaps_txt}\n\n"
+            f"CHAPTER EXCERPTS:\n" + ("\n\n".join(excerpt_blocks) or "No chapter files supplied.")
+        )
+        examiner_report = self.execute(prompt)
+        return {**dossier, "examiner_report": examiner_report}

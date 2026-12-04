@@ -2,338 +2,256 @@
 
 **Modular, Local-First Medical Research & Evidence-Synthesis Suite**
 
-`ClinSynth-Suite` is a modular derivative of [`noora-noureldin2000/MedDraft_AI-`](https://github.com/noora-noureldin2000/MedDraft_AI-) (upstream MIT License preserved in [`LICENSE`](LICENSE)).
+`ClinSynth-Suite` is a modular derivative of [`noora-noureldin2000/MedDraft_AI-`](https://github.com/noora-noureldin2000/MedDraft_AI-) (upstream **MIT License** preserved intact in [`LICENSE`](LICENSE)).
 
-It turns the upstream pipeline into a strict, local-first research and evidence-synthesis suite covering **6 study formats**:
+It upgrades the upstream manuscript assistant into a strict, local-first, 6-stage research and evidence-synthesis suite covering **6 study formats**:
 **Systematic Reviews (`systematic`), Umbrella Reviews (`umbrella`), Scoping Reviews (`scoping`), Narrative Reviews (`narrative`), Cross-Sectional Studies (`cross-sectional`), and Master's/PhD Theses (`thesis`).**
 
-All math and scoring (deduplication, PRISMA/PRIOR counts, Cohen's Kappa, extraction grounding) are owned by deterministic Python, while LLMs handle text comprehension, quote-anchored JSON extraction/screening, and prose drafting/auditing.
+**Strict Python vs. LLM Split:** Deterministic Python owns ALL math, scoring, deduplication, PRISMA/PRIOR balance checks, Cohen's Kappa, RoB 2 / ROBINS-I / JBI / NOS / AMSTAR 2 / ROBIS algorithms, Pieper CCA overlap matrices, GRADE certainty scoring, Table 1 / regression validation, causal-language linting, numeric fidelity checks, and BibTeX generation. LLMs ONLY screen text, return quote-anchored JSON answers, draft prose from locked evidence tables, or propose rewrites.
 
 ---
 
-## 🌟 Core Features
+## 🏗️ 6-Stage Architecture
 
-1. **Two-Tier Gemini Tier 1 Routing (`model_router.py`)**:
-   - `EXTRACTION_MODEL` (`gemini-3.8-flash`, optional `gemini-4-hydrogen`) handles screening, PDF extraction, appraisal signaling questions, and retry loops.
-   - `WRITING_MODEL` (`gemini-4-neon`) handles IMRaD drafting, Discussion, rebuttals, and final audits (`SIMPLE_MODEL` retained as fallback).
-2. **Study-Type & Skill Firewall (`study_router.py`) + Section-Level Search Lock**:
-   - Loads `study_spec.json` from `--project-dir` with **positive + negative skill routing** (blocks hardcoded Cairo Dentistry `Thesis_guide.md` / `thesis-master-guide` unless explicitly enabled; blocks `systematic-review-discussion`/GRADE in `scoping`, `cross-sectional`, and `narrative` studies; defaults `--humanize` to neutral `humanizer_general.md`).
-   - Hard-locks Phase 1 web search **OFF** for `methods` and `results` in structured designs (`systematic`, `umbrella`, `scoping`, `cross-sectional`, `thesis`), allowing live literature search only for `introduction`, `discussion`, and `narrative`.
-3. **Multi-Chapter Thesis State Checkpointing (`thesis_state.py`)**:
-   - `--chapter` persists locked objectives, operational definitions, sample counts, abbreviations, and table/figure registries in `thesis_state.json`.
-4. **Stage 0 Mini-Covidence Screening Suite (`meddraft_ai/screening/` + `meddraft_ai/integrations/`)**:
-   - Local SQLite (`screening.db`) lifecycle tracking, normalized importers (PubMed `.nbib`/`.csv`, Scopus `.ris`/`.csv`, ScienceDirect `.ris`, Google Scholar `.ris`/`.csv`, ClinicalTrials.gov `.csv`/NCT JSON tagged as `register` vs `database`), and file bridges for Covidence, Rayyan, DistillerSR, and Zotero (`.bib` + PDFs).
-   - Fast 4-pass ASySD/Covidence/Rayyan deduplication (`rapidfuzz` + multi-round blocking + Union-Find clustering + Smart Master-Record Picker + Pass 4 gray-zone manual review + ClinicalTrials.gov NCT cross-linking).
-   - `asreview` CPU TF-IDF active learning, CADIMA 50–100 pilot Cohen's Kappa, blind Reviewer 2 CSV export/import, conflicts-only adjudication, high-recall `EXTRACTION_MODEL` JSON batch screening, and a local **Streamlit** UI (`ui_app.py`).
-5. **Two-Way CSV Audit Firewall (`sync-overrides` + `prisma_exporter.py`)**:
-   - Exports human-auditable CSVs under `projects/<study>/audit_exports/` (`00_pilot_kappa_report.csv` through `06_prisma2020_ready.csv`) with `human_override` / `human_verified` columns and deterministic PRISMA 2020 / PRISMA-ScR / PRIOR balance verification.
-   - `python -m meddraft_ai sync-overrides` ingests human edits back into `screening.db` before downstream drafting unlocks.
-6. **Multi-Database Academic Search, Zero-Hallucination PDF Extraction, APA 7th Results, Live Reference Validation, Google Images Search, & Dual Export**:
-   - Preserves all upstream `MedDraft_AI` capabilities: PubMed, ScienceDirect, Scholar, CrossRef, Semantic Scholar, Europe PMC, ClinicalTrials.gov, Docling/pdfplumber grounded extraction, CrossRef/PubMed live validation, and Markdown/DOCX export.
+| Stage | Subsystem | Python Owns (Deterministic) | LLM Owns (`EXTRACTION_MODEL` / `WRITING_MODEL`) |
+|---|---|---|---|
+| **Stage 0** | Mini-Covidence Screening (`meddraft_ai/screening/`, `meddraft_ai/integrations/`) | SQLite `screening.db`, RIS/NBIB/CSV/Covidence/Rayyan/DistillerSR/Zotero import, 4-pass ASySD dedup (`rapidfuzz`), NCT linking, CADIMA Kappa, `asreview` CPU TF-IDF, PRISMA CSV firewall, `sync-overrides` | `EXTRACTION_MODEL`: high-recall JSON batch screening with verbatim quote anchors (`ai-screen`) |
+| **Stage 1** | Template Extraction (`meddraft_ai/extraction/`) | SHA-256 `DoclingParseCache` (`cache/pdf_parse_cache.db`), type/quote verification, `NOT_REPORTED` enforcement, `extraction_review.csv` + `sync-overrides` | `EXTRACTION_MODEL`: schema-driven per-cell extraction with bounded async concurrency |
+| **Stage 2** | Trustworthiness & Critical Appraisal (`meddraft_ai/appraisal/`) | CrossRef/PubMed/ClinicalTrials.gov registration & retraction checks, baseline dispersion checks, RoB 2 / ROBINS-I / JBI / NOS / AMSTAR 2 / ROBIS decision trees, review CSVs | `EXTRACTION_MODEL`: quote-anchored signaling answers |
+| **Stage 3** | Synthesis, Overlap & Statistics (`meddraft_ai/synthesis/`) | Primary-study overlap matrix & Pieper CCA (`overlap_cca.json`), per-outcome GRADE scoring (`grade_evidence_profile.json`), Table 1 / regression JSON validator & Markdown formatter (`observational_stats.py`) | `WRITING_MODEL`: `DiscordanceWriter`, `grade-sof-writer` SoF footnotes, `ObservationalStatsWriterSpecialist` narrative |
+| **Stage 4** | Design-Specific Drafting (`meddraft_ai/core/study_router.py`, `meddraft_ai/agents/specialists.py`) | Positive + negative skill firewall, Section-Level Web-Search Lock, swappable YAML `UniversityProfile`, `ThesisStateManager` (`thesis_state.json`) | `WRITING_MODEL`: `CoreWriterSpecialist`, `SystematicReviewDiscussionSpecialist`, `ThesisConsistencyKeeperSpecialist`, `VivaExaminerSpecialist` |
+| **Stage 5** | Post-Humanization Gates & Export (`meddraft_ai/validation/`, `meddraft_ai/export/`) | `causal_linter` + CSV/JSON audit, `universal_fidelity` across all 6 formats, `verify_and_report_references`, `pandoc_bib_exporter` (`[@AuthorYear]` + `.bib` + `--csl` DOCX) | `WRITING_MODEL`: optional `HumanizerSpecialist` (`humanizer_general.md`), associational rewrite suggestions |
 
 ---
 
-## 🚀 Quick Start
+## 📊 Study-Type Activation Matrix
 
-### 1. Prerequisites
-- **Python 3.11 recommended** (maintains compatibility while avoiding Windows Python 3.12 `pypdfium2` native crashes)
-- Node.js 18+ (for Playwright stealth browser engine)
-- Optional: Pandoc (for advanced DOCX conversion)
+| Study Type (`--type`) | Guideline | Screening & Extraction | Appraisal Tools | Synthesis Tools | Stage 4 Drafting Pack(s) | Stage 5 Auditor / Gates | Phase 1 Web-Search Lock |
+|---|---|---|---|---|---|---|---|
+| `systematic` | **PRISMA 2020** | Stage 0 + Stage 1 | `inspect-sr`, `rob2`, `robins-i`, `jbi-nos` | `grade` | `systematic-review-discussion` | `prisma-p-auditor`, `universal_fidelity`, DOI/PMID | OFF for `methods`, `results`, `abstract`, `references`; ON for `intro`, `discussion` |
+| `umbrella` | **PRIOR** | Stage 0 + Stage 1 | `inspect-sr`, `amstar2-robis` | `cca`, `grade` | `prior-umbrella`, `systematic-review-discussion` | `prisma-p-auditor`, `universal_fidelity`, DOI/PMID | OFF for `methods`, `results`, `abstract`, `references`; ON for `intro`, `discussion` |
+| `scoping` | **PRISMA-ScR** | Stage 0 + Stage 1 | Optional (`jbi-nos`) | Descriptive / charting (GRADE blocked) | `prisma-scr-gap-map`, `review-article-architecture` | `prisma-p-auditor`, `universal_fidelity` (rejects GRADE), DOI/PMID | OFF for `methods`, `results`, `abstract`, `references`; ON for `intro`, `discussion` |
+| `narrative` | **SANRA** | Optional PDF/Stage 1 | N/A | Thematic / mechanistic (GRADE blocked) | `sanra-narrative`, `review-article-architecture` | `sanra-narrative`, `universal_fidelity`, DOI/PMID | **ON** across sections |
+| `cross-sectional` | **STROBE / CHERRIES** | Template / Raw Stats JSON | `jbi-nos` (analytical) | `observational_stats` (GRADE blocked) | `observational-stats-writer`, `results-analysis` | `strobe-cherries-auditor`, **`causal_linter`**, `universal_fidelity`, DOI/PMID | OFF for `methods`, `results`, `abstract`, `references`; ON for `intro`, `discussion` |
+| `thesis` | **University YAML Profile** | Stage 0 / Stage 1 / Stats JSON | Design-dependent | Design-dependent + `thesis_state.json` | `university-thesis-profiles`, `thesis-consistency-keeper`, `thesis-discussion-writer` | `viva-examiner`, **`causal_linter`** (if observational), `universal_fidelity`, DOI/PMID | OFF for `methods`, `results`, `abstract`, `references`; ON for `intro`, `discussion` |
 
-### 2. Installation
-```bash
-# Clone or navigate to the repository
+---
+
+## 💻 Local Windows Setup (Python 3.11 + Gemini Tier 1 `.env`)
+
+> **Why Python 3.11?** Upstream Windows environments running Python 3.12 can encounter native `pypdfium2` teardown crashes during PDF collection. ClinSynth-Suite targets **Python 3.11** for full stability on Windows 10/11 while preserving Python 3.11+ compatibility across Linux/macOS.
+
+### 1. Install Prerequisites & Python 3.11 Virtual Environment (PowerShell)
+
+```powershell
+# 1. Verify Python 3.11 is installed
+py -3.11 --version
+
+# 2. Clone and enter ClinSynth-Suite
+git clone https://github.com/usama-ma/ClinSynth-Suite.git
 cd ClinSynth-Suite
 
-# Install Python dependencies
+# 3. Create and activate Python 3.11 venv
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 4. Install Python dependencies
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 
-# Install Node dependencies, compile the browser engine, and download Chromium
+# 5. (Optional) Install Node Playwright browser engine for Scholar/search fallback
 npm run setup
+
+# 6. (Optional) Install Pandoc for compiled DOCX + CSL bibliography rendering
+winget install --id JohnMacFarlane.Pandoc -e
 ```
 
-### 3. Configuration
-Copy `.env.example` to `.env` and set your API keys:
-```bash
-cp .env.example .env
+### 2. Configure Gemini Tier 1 Routing (`.env`)
+
+Copy `.env.example` to `.env` (gitignored automatically) and configure two-tier routing:
+
+```powershell
+Copy-Item .env.example .env
 ```
 
-Edit `.env`:
 ```env
+# --- Gemini Tier 1 Two-Tier Model Routing (OpenAI-compatible endpoint) ---
 LLM_PROVIDER=simple
-SIMPLE_API_KEY=your_gemini_or_openai_api_key
+SIMPLE_API_KEY=your_gemini_tier1_api_key
 SIMPLE_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+
+# Low-latency / high-recall tier: screening, Docling/PDF extraction, appraisal signaling questions, retry loops
 EXTRACTION_MODEL=gemini-3.8-flash
+# Optional high-recall escalation for difficult PDF extraction:
+# EXTRACTION_MODEL=gemini-4-hydrogen
+
+# High-reasoning tier: IMRaD drafting, Discussion, SoF footnotes, rebuttals, viva & final audits
 WRITING_MODEL=gemini-4-neon
 SIMPLE_MODEL=gemini-4-neon
 
-# Academic APIs (Optional but recommended)
+# Concurrency cap for async Stage 0-2 LLM & CrossRef/PubMed/CTG checks
+LLM_MAX_CONCURRENCY=5
+
+# Optional Academic & Image APIs
 NCBI_API_KEY=your_ncbi_key
 SCIENCEDIRECT_API_KEY=your_elsevier_key
-
-# Google Images search (optional; any configured subset works)
 SERP_API_KEY=your_serpapi_key
-GOOGLE_CSE_API_KEY=your_google_cloud_key
-GOOGLE_CSE_ID=your_search_engine_id
 BRAVE_API_KEY=your_brave_key
 ```
 
 ---
 
-## 💻 CLI Usage
+## 🚀 End-to-End Quickstart Commands (All 6 Study Formats)
+
+### 0. Scaffold Any Project (`init-project`)
 
 ```bash
-# Basic Manuscript Generation
-python main.py --topic "Impact of SGLT2 inhibitors on renal outcomes in T2D"
+# Systematic Review (PRISMA 2020)
+python -m meddraft_ai init-project ./projects/sglt2_sr --type systematic --title "SGLT2 inhibitors in HFpEF"
 
-# Full Thesis Generation with On-Demand Humanization
-python main.py --topic "Artificial intelligence in digital pathology" --type thesis --humanize
+# Umbrella Review (PRIOR)
+python -m meddraft_ai init-project ./projects/obesity_umbrella --type umbrella --title "GLP-1 agonists across cardiometabolic outcomes"
 
-# Systematic Review with PDF Reference Ingestion
-python main.py --topic "Telemedicine in rural cardiology" --type systematic-review --pdf-input ./sample_paper.pdf
+# Scoping Review (PRISMA-ScR + PCC)
+python -m meddraft_ai init-project ./projects/ai_triage_scoping --type scoping --title "LLM clinical triage tools in primary care"
 
-# Specifying Output Formats and Search Depth
-python main.py --topic "CAR-T cell therapy in refractory lymphoma" --search-depth 15 --output-format both
+# Narrative Review (SANRA)
+python -m meddraft_ai init-project ./projects/microbiome_narrative --type narrative --title "Oral-gut microbiome axis"
 
-# Source-grounded thesis Discussion generation from project files
-python main.py --topic "Hibiscus extract on periodontal healing" --type thesis --project-dir ./projects/BioGap_G2_Hibiscus
+# Cross-Sectional / KAP Survey (STROBE / CHERRIES + Causal Linter)
+python -m meddraft_ai init-project ./projects/kap_survey --type cross-sectional --title "Burnout and sleep quality among residents"
 
-# Source-grounded SR/MA Discussion + deterministic skill gate
-python main.py --topic "Triple therapy in uncontrolled hypertension" --type systematic-review \
-  --project-dir ./projects/triple-therapy --sr-require "MSSBP week 8" --sr-require "serious adverse events" --humanize
-
-# Zero-hallucination structured extraction of a single study PDF
-# → auditable JSON (every field: value + verbatim quote + page + verification status)
-# → highlighted proof PDF with all verified quotes marked
-python main.py --parse-pdf ./sample_paper.pdf --out ./outputs/sample_extraction.json --annotated-pdf ./outputs/sample_annotated.pdf
+# Master's / PhD Thesis (swappable YAML profile + thesis_state.json; use --profile example_bilingual_arabic for EN+AR)
+python -m meddraft_ai init-project ./projects/my_thesis --type thesis --profile default_academic --title "Salivary MMP-8 in Stage III Periodontitis"
 ```
 
-The `--parse-pdf` flow runs the full 4-pass pipeline with no truncation: Docling conversion → IMRaD semantic chunking → Methods / Results+Tables / Discussion extraction (each verified verbatim against source with numeric-fidelity checks and self-correction retries) → verified cross-section audit. Fields absent from the source are emitted as `NOT_REPORTED`, never invented.
-
-`--project-dir` points at a folder of Markdown materials (protocol, results, notes); when omitted but `--pdf-input` is given, the PDF's parent folder is auto-detected as the project directory.
-
-### Research Surfer CLI (`refs`)
-
-The `research-surfer` skill (`meddraft_ai/prompts/research_surfer/`) wraps the same search orchestrator and browser engine behind a standalone CLI. All commands run from the repo root:
+### 1. Stage 0 — Mini-Covidence Screening & Two-Way Audit Firewall
 
 ```bash
-# Combined API + stealth-browser deep search (PubMed, ScienceDirect, Scholar, CrossRef, Semantic Scholar, Europe PMC)
-python -m meddraft_ai refs deep-search "your query string" --limit 5
+# Import PubMed/Scopus/ClinicalTrials.gov or Covidence/Rayyan/DistillerSR/Zotero
+python -m meddraft_ai screen import --db ./projects/sglt2_sr/screening.db ./exports/pubmed.nbib ./exports/ctg.csv
+python -m meddraft_ai screen import --db ./projects/sglt2_sr/screening.db --tool zotero ./exports/zotero.bib --pdf-root ./exports/files
 
-# Google Scholar direct browser search (Playwright stealth)
-python -m meddraft_ai refs scholar-search "your query string" --limit 5
+# 4-pass ASySD/Covidence/Rayyan deduplication + NCT cross-linking
+python -m meddraft_ai screen dedup --db ./projects/sglt2_sr/screening.db
 
-# Paper deep dive: abstract, open-access status, PMCID, PDF link
-python -m meddraft_ai refs deep-dive "10.1038/nature12373"   # DOI, PMID, or JSON
+# CADIMA pilot Kappa, ASReview CPU TF-IDF prioritization, blind Reviewer 2 CSV, AI batch screening
+python -m meddraft_ai screen pilot --db ./projects/sglt2_sr/screening.db --n 50 --kappa
+python -m meddraft_ai screen prioritize --db ./projects/sglt2_sr/screening.db
+python -m meddraft_ai screen export-r2 --db ./projects/sglt2_sr/screening.db --out ./projects/sglt2_sr/audit_exports/r2_blind.csv
+python -m meddraft_ai screen ai-screen --db ./projects/sglt2_sr/screening.db --pico "Adults with HFpEF receiving SGLT2i vs placebo"
 
-# Download an open-access PDF to outputs/downloaded_papers/
-python -m meddraft_ai refs download "{\"title\": \"Paper Title\", \"pdf_url\": \"https://example.com/paper.pdf\"}"
+# Export full audit CSV pack + sync human overrides back before Stage 1
+python -m meddraft_ai screen export-audit --db ./projects/sglt2_sr/screening.db --audit-dir ./projects/sglt2_sr/audit_exports --framework prisma2020
+python -m meddraft_ai sync-overrides --project-dir ./projects/sglt2_sr --strict-verified
 
-# Trace nested/secondary citations in a PDF or excerpt to root sources (dual attribution)
-python -m meddraft_ai refs secondary-cite ./sample_paper.pdf --style Harvard
-python -m meddraft_ai refs secondary-cite "GLUT4 translocation is blunted [28]. References 28. Roden M, et al. J Clin Invest. 1996;97:2859-65." --markdown
-
-# Filtered ClinicalTrials.gov search + full record by NCT ID
-python -m meddraft_ai refs trials-search --condition "multiple sclerosis" --phase "Phase 3" --status Recruiting --limit 5
-python -m meddraft_ai refs trials-get NCT04368728
-
-# Draft structured Scholar search angles for a topic (search playbook)
-python -m meddraft_ai refs plan-angles "SGLT2 inhibitors renal outcomes"
+# Launch local Streamlit screening UI (I/E/M shortcuts + conflict resolution)
+python -m meddraft_ai screen ui --db ./projects/sglt2_sr/screening.db
 ```
 
-### Google Images Search with Free-Tier Fallback
-
-`refs image-search` answers visual reference requests (figures, anatomy, histology, devices) by chaining SerpApi → Brave → Playwright. It stops as soon as the requested number of unique images is filled, and a local ledger skips any provider whose free tier is used up. Google Custom Search JSON API remains supported as a legacy provider for grandfathered projects.
-
-| Order | Provider | Free tier | Credentials |
-| --- | --- | --- | --- |
-| 1 | SerpApi Google Images | 100 searches/month | `SERP_API_KEY` |
-| 2 | Brave Images API | 2,000 queries/month | `BRAVE_API_KEY` |
-| 3 | Playwright Google Images | No API quota | Node.js + built browser engine |
-| Legacy | Google Custom Search JSON API | 100 queries/day, grandfathered projects only | `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_ID` |
-
-> **Google CSE status:** Google closed the Custom Search JSON API to new customers, and existing access ends on **2027-01-01**. A new project receives `403 Permission denied on the service` even with the API enabled, a valid key, and a valid `cx`. Add `google_cse` to `IMAGE_SEARCH_PROVIDER_ORDER` only if the project already had access before the closure.
+### 2. Stage 1 & Stage 2 — Cached Extraction & Hybrid Trustworthiness / Appraisal
 
 ```bash
-# Show which providers are configured and how much local free-tier quota is left
-python -m meddraft_ai refs image-providers
-# "credentials set" means present, not validated; run one search to confirm the key/API enablement.
+# Stage 1: Template-driven extraction over SHA-256 cached Docling IMRaD chunks
+python -m meddraft_ai extract-template --project-dir ./projects/sglt2_sr \
+  --template ./projects/sglt2_sr/extraction_template.yaml --pdfs "./projects/sglt2_sr/included studies/"*.pdf
 
-# Search and render Markdown images for a chat client
-python -m meddraft_ai refs image-search "gingival sulcus histology" --limit 3 --markdown
+# Stage 2: Trustworthiness (INSPECT-SR FIRST) & Critical Appraisal
+python -m meddraft_ai appraise --project-dir ./projects/sglt2_sr --tool inspect-sr --input-json ./projects/sglt2_sr/meta/studies_meta.json
+python -m meddraft_ai appraise --project-dir ./projects/sglt2_sr --tool rob2 --input-json ./projects/sglt2_sr/meta/rct_outcomes.json
+python -m meddraft_ai appraise --project-dir ./projects/kap_survey --tool jbi-nos --input-json ./projects/kap_survey/meta/obs_studies.json
+python -m meddraft_ai appraise --project-dir ./projects/obesity_umbrella --tool amstar2-robis --input-json ./projects/obesity_umbrella/meta/reviews.json
 
-# Relevance scoring: require a term, drop clipart, prefer an authoritative host
-python -m meddraft_ai refs image-search "alveolar bone radiograph" \
-  --require-term radiograph --exclude-term clipart --prefer-host ncbi.nlm.nih.gov
-
-# Force one provider, or force the no-key browser fallback with a screenshot
-python -m meddraft_ai refs image-search "suture techniques" --provider-order brave --no-fallback
-python -m meddraft_ai refs image-search "suture techniques" --provider-order browser --screenshot
-
-# Legacy only: explicitly re-enable Google CSE for a grandfathered project
-python -m meddraft_ai refs image-search "suture techniques" \
-  --provider-order serpapi,google_cse,brave,browser
+# Sync human overrides on all Stage 1-2 audit CSVs into locked meta/*.json
+python -m meddraft_ai sync-overrides --project-dir ./projects/sglt2_sr --strict-verified
 ```
 
-Setup:
-
-- **SerpApi:** create an account and copy the private API key into `SERP_API_KEY`.
-- **Brave:** subscribe to the free Search plan and put the key in `BRAVE_API_KEY`.
-- **Google CSE (legacy only):** create a Programmable Search Engine, enable **Image search** and **Search the entire web**, copy the Search Engine ID into `GOOGLE_CSE_ID`, then enable the **Custom Search API** and create an API key in the same Cloud project. New projects are not entitled and will receive `403 Permission denied on the service`; use SerpApi or Brave instead.
-- **Browser fallback:** run `npm install && npm run build` in `meddraft_ai/search/browser_engine/`. Google may present a CAPTCHA; with the default `BROWSER_HEADLESS=false` the window opens so it can be solved manually.
-
-The quota ledger lives at `.cache/image_search_quota.json` (gitignored). It records successes, daily/monthly rollovers, and short 429 cooldowns. It is best-effort: it cannot see usage from other machines or other tools sharing a key, so the provider's own dashboard remains authoritative.
-
-Agent binding: register `get_image_search_tool_schema()` in the model's `tools` list. The schema exposes `query`, `num_results`, `safe_search`, `required_terms`, and `exclude_terms`. Dispatch the model's arguments with `execute_image_search_tool(arguments)`; no manual translation is needed. Returned results are deliberately small (`title`, `image_url`, `thumbnail_url`, `context_url`, `width`, `height`, `provider`). Tell the model to render them as `![Title](image_url)`; `render_markdown(envelope)` does it directly. `image_url` can be passed straight to a multimodal model that accepts URLs, while `--screenshot` gives a local PNG for vision clients that require a file path.
-
-### Systematic-Review Discussion CLI (`sr`)
-
-The `systematic-review-discussion` skill exposes its deterministic gates as a standalone CLI:
+### 3. Stage 3 — Umbrella CCA Overlap & Per-Outcome GRADE Certainty
 
 ```bash
-# List and classify every file in the protocol / included / meta / prior-review folders
-python -m meddraft_ai sr inventory "./projects/triple-therapy" --json
+# Umbrella review primary-study overlap matrix + Pieper CCA + DiscordanceWriter
+python -m meddraft_ai cca --project-dir ./projects/obesity_umbrella --input-json ./projects/obesity_umbrella/meta/review_studies.json --draft-discordance
 
-# Gate a drafted Discussion (exit 1 on error-severity findings)
-python -m meddraft_ai sr audit "./projects/triple-therapy/Discussion_Draft.md" \
-  --require "MSSBP week 8" --require "BP control rate" --require "serious adverse events"
-
-# Confirm every quantitative token exists in the evidence files
-python -m meddraft_ai sr fidelity --draft "./projects/triple-therapy/Discussion_Draft.md" \
-  --source "./projects/triple-therapy/meta" --source "./projects/triple-therapy/included studies"
-
-# Render the plug-and-play system command from a JSON study spec
-python -m meddraft_ai sr brief --spec "./projects/triple-therapy/study_spec.json" --out "./projects/triple-therapy/discussion_brief.md"
+# Per-outcome deterministic GRADE scoring (auto-loads INSPECT-SR & RoB locks from meta/) + SoF footnotes
+python -m meddraft_ai grade --project-dir ./projects/sglt2_sr --input-json ./projects/sglt2_sr/meta/pooled_outcomes.json --draft-footnotes
 ```
 
-### Stage 0 Mini-Covidence Screening & Audit Firewall (`screen` + `sync-overrides`)
+### 4. Stage 4 & Stage 5 — Design-Routed Drafting, Hard Post-`--humanize` Gate & Export
 
 ```bash
-# Import database & ClinicalTrials.gov register exports into screening.db
-python -m meddraft_ai screen import --db "./projects/my_sr/screening.db" ./exports/pubmed.nbib ./exports/scopus.ris ./exports/ctg.csv
+# Cross-sectional drafting from Table 1 / regression JSON + humanization + hard post-humanization fidelity & causal gate
+python main.py --project-dir ./projects/kap_survey --data-file ./projects/kap_survey/meta/stats.json --humanize --strict-gates
 
-# Run fast 4-pass ASySD/Covidence/Rayyan deduplication + NCT cross-linking
-python -m meddraft_ai screen dedup --db "./projects/my_sr/screening.db"
+# Thesis chapter checkpointing (reads university_profile.yaml + locks/checks thesis_state.json)
+python main.py --project-dir ./projects/my_thesis --type thesis --chapter "Chapter 3: Materials and Methods" --humanize --strict-gates
+python main.py --project-dir ./projects/my_thesis --type thesis --chapter "Chapter 5: Discussion" --humanize --strict-gates
 
-# Select a CADIMA pilot sample, prioritize via ASReview TF-IDF, and export/import blind Reviewer 2 CSV
-python -m meddraft_ai screen pilot --db "./projects/my_sr/screening.db" --n 50 --kappa
-python -m meddraft_ai screen prioritize --db "./projects/my_sr/screening.db"
-python -m meddraft_ai screen export-r2 --db "./projects/my_sr/screening.db" --out "./projects/my_sr/audit_exports/reviewer_2_blind.csv"
-python -m meddraft_ai screen import-r2 --db "./projects/my_sr/screening.db" --csv "./projects/my_sr/audit_exports/reviewer_2_blind.csv"
+# Stage 5 Standalone Quality Gates & Viva Check
+python -m meddraft_ai lint-causal --draft ./outputs/kap_manuscript.md --project-dir ./projects/kap_survey --suggest-rewrites --json
+python -m meddraft_ai verify-fidelity --draft ./outputs/kap_manuscript.md --project-dir ./projects/kap_survey --json
+python -m meddraft_ai viva-check --project-dir ./projects/my_thesis --out ./projects/my_thesis/viva_dossier.md
 
-# Export full 8-file audit CSV pack (PRISMA 2020 / PRISMA-ScR / PRIOR) & sync human overrides
-python -m meddraft_ai screen export-audit --db "./projects/my_sr/screening.db" --audit-dir "./projects/my_sr/audit_exports" --framework prisma2020
-python -m meddraft_ai sync-overrides --db "./projects/my_sr/screening.db" --audit-dir "./projects/my_sr/audit_exports"
+# Preserve [@AuthorYear] citation keys + build verified .bib + compile DOCX via Pandoc --citeproc
+python -m meddraft_ai export-bib --draft ./outputs/sglt2_manuscript.md --out-dir ./outputs/submission \
+  --db ./projects/sglt2_sr/screening.db --ref-report ./outputs/reference_verification_report.json --csl ./styles/nature.csl
 
-# Launch local Streamlit screening UI (I/E/M keyboard shortcuts + conflicts tab)
-python -m meddraft_ai screen ui --db "./projects/my_sr/screening.db"
-
-# Multi-chapter thesis checkpointing (thesis_state.json)
-python main.py --topic "Periodontal biomarkers" --type thesis --project-dir "./projects/my_thesis" --chapter "Material and Methods"
-```
-
-Low-level DOM navigation (mapped `data-agent-id`) is available through the compiled browser engine directly:
-
-```bash
-node meddraft_ai/search/browser_engine/dist/cli.js navigate <url>
-node meddraft_ai/search/browser_engine/dist/cli.js click <url> <id>
+# Existing SR & Research Surfer tools
+python -m meddraft_ai sr inventory ./projects/sglt2_sr --json
+python -m meddraft_ai sr audit ./outputs/discussion.md --require "primary outcome"
+python -m meddraft_ai sr fidelity --draft ./outputs/discussion.md --source ./projects/sglt2_sr/meta
+python -m meddraft_ai refs deep-search "SGLT2 inhibitors HFpEF" --limit 5
+python -m meddraft_ai refs trials-search --condition "HFpEF" --phase "Phase 3" --status Recruiting
 ```
 
 ---
 
-## 🧠 Agent Skills & Prompt Packs
+## 🧠 Prompt Packs & Agent Skills
 
-Three skill layers are wired into the pipeline:
-
-**Agent skills (`.agents/skills/`)** — quality gates and compliance guides applied to AI-assisted work in this repository. They are pinned in `skills-lock.json` (the `npx skills` lockfile format), and `tests/test_skills_lock.py` verifies every installed skill directory has a matching lock entry:
-
-| Skill | Role |
-|---|---|
-| `clean-code-guard` | Reactive review of generated/changed production code (Clean Code, SOLID, DRY, KISS, YAGNI, LLM failure modes) |
-| `test-guard` | Reactive review of generated/changed test code |
-| `docs-guard` | Reactive review of generated/changed documentation |
-| `thesis-master-guide` | Cairo University Faculty of Dentistry Master Thesis formatting and content guide (27-component order, margins, spacing, reference style) |
-| `systematic-review-discussion` | SR/MA Discussion architect: zero-omission outcome coverage, RCI interpretation, GRADE-calibrated certainty, two-tier limitations, and a deterministic audit + numeric-fidelity CLI (mirrored in `meddraft_ai/prompts/`) |
-| `secondary-citation-extractor` | Nested/secondary citation tracing: distinguishes container vs root authors, maps in-text keys to the bibliography, verifies via Crossref/PubMed/Scholar, emits dual `as cited in` attribution |
-| `medical-clinicaltrials` | Filtered ClinicalTrials.gov search (condition/intervention/phase/status) + full NCT-ID records for evidence tables and recruitment tracking (no API key) |
-| `citation-integrity` | Numbered sequential citations, academic-sources-only rule, and QA checklist for literature reviews and methodology sections |
-| `surgical-word-reduction` | 3-pass surgical word-count reduction (structural trim → syntactic tightening → micro-polish) with section protocols, replacement dictionary, and preservation checklist |
-| `academic-search-agent` | Three-phase Scholar playbook: breadth angles → authoritative deep-reads → single-question iteration with word budgets |
-| `pdf` | PDF toolkit: layout-aware text/table extraction, scanned-PDF OCR fallback, merge/split/rotate/metadata, and fillable or annotation-based form filling (mirrored in `meddraft_ai/prompts/pdf/`) |
-| `pptx` | Deck builder: 16:9 native-shape design engine (blueprint → `.pptx`) plus quota-aware figure sourcing through the SerpApi → Brave → Playwright image chain (legacy Google CSE opt-in; mirrored in `meddraft_ai/prompts/pptx/`) |
-
-**Nature Paper Skills layer (20 skills)** — manuscript integrity, revision, and submission skills from [Boom5426/Nature-Paper-Skills](https://github.com/Boom5426/Nature-Paper-Skills) (upstream v0.2.0; MIT + Apache-2.0, see `meddraft_ai/prompts/nature-paper-skills/`). Wiring: `meddraft_ai/core/nature_integration.py`, auto-routed by `match_skill_for_task()`, carried by the existing specialists plus the new `RebuttalSpecialist`:
-
-| Skills | Role |
-|---|---|
-| `claim-source-verification` | Semantic claim→source support check (validator proves a DOI *exists*; this proves the paper *says* it) |
-| `stats-reporting-audit` | Reporting audit: independent-unit `n`, replication, multiple comparisons, legend stats |
-| `submission-audit` | Pre-submission / resubmission preflight QA |
-| `rebuttal-response` + `paper-reviewer` | Author-side point-by-point rebuttals + referee checklists with reply grading |
-| `manuscript-optimizer` / `results-section-revision` | Structural + late-stage Results flow repair |
-| `figure-planner` / `figure-style` | One-claim-per-figure design, legend sync, legibility checklist |
-| `scientific-prose-style` / `anti-defensive-writing` / `write-scientific-manuscript` | Sentence lint, de-auditing, clarity/logic diagnosis |
-| `data-availability` / `paper-bootstrap` / `draft-marker-discipline` | Data-sharing statements, project init, multi-session tracking |
-| `review-article-architecture` | New article type: Reviews / surveys / Perspectives |
-| `paper-analyzer` / `results-analysis` | Single-paper deep notes; experiment-outputs → findings bridge |
-| `citation-verifier` | Offline `.bib` hygiene complementing live-API validation |
-| `nature-portfolio-playbook` | Venue fit + policy preflight (Nature / Methods / Biotech) |
-
-**Automatic routing:** `SkillRegistry.match_skill_for_task()` calls out skills automatically whenever the task text carries their signals (`as cited in` → `secondary-citation-extractor`; trial/phase/NCT language → `medical-clinicaltrials`; mixed Arabic + Latin script, or Arabic/RTL + document wording → `arabic-mixed-rtl`; systematic-review/meta-analysis + Discussion language → `systematic-review-discussion`; literature-review/numbered-citation language → `citation-integrity`; reduce-word-count/word-limit/shorten-manuscript language → `surgical-word-reduction`; background/timeline/research-log language → `academic-search-agent`; PDF parsing/extraction/form language → `pdf`). Script detection lives in `meddraft_ai/core/language_routing.py`. The pipeline likewise auto-runs them: `main.py` Phase 1 adds a bounded ClinicalTrials.gov lookup for clinical topics, Phase 2b traces secondary citations from any `--pdf-input`, and Phase 4b audits a systematic-review/meta-analysis Discussion against the skill gates. `TrialsSpecialist` / `SecondaryCitationSpecialist` / `SystematicReviewDiscussionSpecialist` (`meddraft_ai/agents/specialists.py`) carry the skill contexts for LLM-grounded work, while `citation-integrity` and `surgical-word-reduction` feed `CoreWriter`/`ProofReader` and `academic-search-agent` feeds `DeepResearchSpecialist`.
-
-**Pipeline prompt packs (`meddraft_ai/prompts/`)** — domain prompts indexed at runtime by the `SkillRegistry` (`meddraft_ai/core/skill_registry.py`). Newly added packs must be listed in `REGISTERED_PROMPT_SUBDIRS` (registration is enforced by `tests/test_skill_registry.py`):
-
-`academic-writing` · `academic_research_skills` · `academic-search-agent` · `citation-integrity` · `surgical-word-reduction` · `claude_scientific_writer` · `docx` · `pptx` · `doi_reference_validator` · `humanizer-main` · `humanizer_noora` · `language-refinement` · `medical-clinicaltrials` · `medical_research_skills` · `med_paper_assistant` · `pdf` · `research_surfer` · `sciwrite` · `secondary-citation-extractor` · `thesis-discussion-writer` · `systematic-review-discussion` · `claim-source-verification` · `citation-verifier` · `stats-reporting-audit` · `submission-audit` · `rebuttal-response` · `paper-reviewer` · `manuscript-optimizer` · `results-section-revision` · `figure-planner` · `figure-style` · `scientific-prose-style` · `anti-defensive-writing` · `write-scientific-manuscript` · `data-availability` · `draft-marker-discipline` · `paper-bootstrap` · `review-article-architecture` · `paper-analyzer` · `results-analysis` · `nature-portfolio-playbook` · `nature-paper-skills` (manifest + section-contract references)
-
-The `pptx` pack adds a 16:9 native-shape deck engine (blueprint JSON → editable `.pptx`) and quota-aware figure sourcing: `scripts/fetch_figures.py` fills figure slots through the SerpApi → Brave → Playwright chain (legacy Google CSE opt-in) and writes a provenance sidecar per image. It is described in `meddraft_ai/prompts/pptx/SKILL.md` and auto-routes on PowerPoint/slide-deck language.
-
-Root-level rule files in `meddraft_ai/prompts/` (`Thesis_guide.md` — the pipeline mirror of the `thesis-master-guide` agent skill — plus `apa_reporting.md`, `agent_instructions.md`, `arabic-mixed-rtl.md`, `document_formatting.md`, `humanizer_general.md`, `proofreading.md`) are indexed automatically. `arabic-mixed-rtl.md` is a standalone skill selected by script detection rather than topic keywords: any request mixing Arabic and Latin letters, or naming Arabic/RTL formatting for a document, routes to it (see `meddraft_ai/core/language_routing.py` and `tests/test_skill_registry.py`).
+- **ClinSynth-Suite Stage 1–5 Prompt Packs (`meddraft_ai/prompts/`):**
+  `template-extractor` · `inspect-sr-appraisal` · `rob2-appraisal` · `robins-i-appraisal` · `jbi-nos-appraisal` · `amstar2-robis-appraisal` · `discordance-writer` · `grade-sof-writer` · `observational-stats-writer` · `prisma-scr-gap-map` · `prior-umbrella` · `sanra-narrative` · `university-thesis-profiles` · `thesis-consistency-keeper` · `strobe-cherries-auditor` · `prisma-p-auditor` · `viva-examiner` · `causal-language-linter`
+- **Upstream Writing, Search & Nature Paper Prompt Packs (`meddraft_ai/prompts/`):**
+  `academic-writing` · `academic_research_skills` · `academic-search-agent` · `citation-integrity` · `surgical-word-reduction` · `claude_scientific_writer` · `docx` · `pptx` · `doi_reference_validator` · `humanizer-main` · `humanizer_noora` · `language-refinement` · `medical-clinicaltrials` · `medical_research_skills` · `med_paper_assistant` · `pdf` · `research_surfer` · `sciwrite` · `secondary-citation-extractor` · `thesis-discussion-writer` · `systematic-review-discussion` · `claim-source-verification` · `citation-verifier` · `stats-reporting-audit` · `submission-audit` · `rebuttal-response` · `paper-reviewer` · `manuscript-optimizer` · `results-section-revision` · `figure-planner` · `figure-style` · `scientific-prose-style` · `anti-defensive-writing` · `write-scientific-manuscript` · `data-availability` · `draft-marker-discipline` · `paper-bootstrap` · `review-article-architecture` · `paper-analyzer` · `results-analysis` · `nature-portfolio-playbook` · `nature-paper-skills`
+- **Rule files (`meddraft_ai/prompts/`):** `humanizer_general.md` (default `--humanize` profile), `arabic-mixed-rtl.md`, `apa_reporting.md`, `agent_instructions.md`, `document_formatting.md`, `proofreading.md`, `Thesis_guide.md` (Cairo Dentistry profile — blocked by default unless `"enable_cairo_thesis_guide": true`).
+- **Agent skills (`.agents/skills/`, pinned in `skills-lock.json`):** `clean-code-guard`, `test-guard`, `docs-guard`, plus core repository workflow skills verified by `tests/test_skills_lock.py`.
 
 ---
 
 ## 🧪 Testing
 
 ```bash
-pytest tests/ -v
-
-# Windows Python 3.12 known issue (see tests/conftest.py): a pypdfium2 native
-# crash at collection time — pytest recovers, but it can be suppressed via:
-pytest tests/ -v --ignore=tests/test_pdf.py
+# Run full test suite (skipping test_pdf.py if Windows Python 3.12 pypdfium2 is present)
+python -m pytest tests/ -v --ignore=tests/test_pdf.py
 ```
 
 ---
 
-## 🏛️ Repository Architecture
+## 🏛️ Repository Layout
 
-```
-D:\GitHub\MedDraft_AI\
-├── main.py                     # CLI entry point — multi-phase manuscript pipeline
+```text
+ClinSynth-Suite/
+├── main.py                         # Pipeline orchestrator (Stages 3-5 + hard post-humanize gate)
 ├── meddraft_ai/
-│   ├── core/                   # Configuration, LLM client, provider routing, SkillRegistry
-│   ├── search/                 # PubMed, ScienceDirect, Scholar, Europe PMC, stealth browser engine
-│   ├── extraction/             # PDF reading, Docling extraction, citation anchoring
-│   ├── screening/              # RIS/CSV parser, deduplication, screeners, PRISMA flow
-│   ├── agents/                 # CoreWriter, Humanizer, Verifier, ProofReader, MedicalWriter
-│   ├── validation/             # Live CrossRef & PubMed reference verification
-│   ├── export/                 # DOCX converter (Pandoc + python-docx), APA/AMA styling
-│   ├── prompts/                # Prompt & skill packs (registered in core/skill_registry.py)
-│   └── templates/              # APA statistical reporting templates
-├── .agents/skills/             # Agent skills: guard skills + thesis-master-guide
-├── skills-lock.json            # Pin file for .agents/skills (npx skills lockfile)
-├── tests/                      # Pytest suite (skill registry, lock, search, PDF, export, validation)
-├── projects/                   # Local research projects for --project-dir (gitignored)
-├── scratch/                    # Ad-hoc drafts and one-off scripts (gitignored)
-├── outputs/                    # Generated manuscripts, downloads, scratch runs (gitignored)
-├── ARCHITECTURE.md             # Pipeline and provider routing diagrams
-├── CONTRIBUTING.md             # Code style, test, and PR process
-├── PLUG_AND_PLAY_PROMPTS.md    # Ready-to-use prompt recipes (.docx twin available)
-├── requirements.txt            # Python dependencies
-├── package.json                # Node / Playwright dependencies (browser engine)
-└── .env.example                # Configuration template
+│   ├── core/                       # config, model_router, study_router, thesis_state, project_scaffold, skill_registry, sr_discussion
+│   ├── screening/                  # Stage 0 SQLite DB, importers, 4-pass dedup, active screener, PRISMA exporter, Streamlit UI, audit_sync
+│   ├── integrations/               # Covidence, Rayyan, DistillerSR, Zotero bridges
+│   ├── extraction/                 # Docling SHA-256 parse cache, template_extractor, grounding_verifier, secondary_citation
+│   ├── appraisal/                  # Stage 2 INSPECT-SR, RoB 2, ROBINS-I, JBI/NOS, AMSTAR 2 / ROBIS engines
+│   ├── synthesis/                  # Stage 3 CCA overlap matrix, GRADE engine, observational Table 1 / regression validator
+│   ├── agents/                     # BaseSpecialist, CoreWriter, Humanizer, ObservationalStatsWriter, ThesisConsistencyKeeper, VivaExaminer, etc.
+│   ├── validation/                 # causal_linter, universal_fidelity, reference_validator
+│   ├── export/                     # pandoc_bib_exporter ([@AuthorYear] + .bib + --citeproc), pandoc_converter, create_docx
+│   ├── search/                     # PubMed, ScienceDirect, CrossRef, OpenAlex, Semantic Scholar, ClinicalTrials, image search, browser engine
+│   ├── prompts/                    # Registered SKILL.md packs + swappable university YAML profiles
+│   └── cli.py                      # Unified CLI (init-project, screen, sync-overrides, extract-template, appraise, cca, grade, lint-causal, verify-fidelity, export-bib, viva-check, sr, refs)
+├── tests/                          # Offline pytest suite covering Core, Stages 0-5, SkillRegistry & skills-lock
+├── .env.example                    # Gemini Tier 1 & API configuration template
+├── requirements.txt                # Python 3.11+ dependencies (rapidfuzz, asreview, streamlit, docling, etc.)
+└── LICENSE                         # MIT License (upstream attribution to noora-noureldin2000/MedDraft_AI-)
 ```
 
 ---
 
-## 📜 License
+## 📜 Attribution & License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+- **Upstream Base:** [`noora-noureldin2000/MedDraft_AI-`](https://github.com/noora-noureldin2000/MedDraft_AI-)
+- **License:** Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for the complete license text.

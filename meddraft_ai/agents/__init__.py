@@ -9,6 +9,10 @@ from .specialists import (
     AcademicPaperSpecialist,
     MedPaperAssistantSpecialist,
     SystematicReviewDiscussionSpecialist,
+    ObservationalStatsWriterSpecialist,
+    ThesisConsistencyKeeperSpecialist,
+    DesignAuditorSpecialist,
+    VivaExaminerSpecialist,
 )
 from .medical_writer_agent import MedicalWriterAgent
 
@@ -23,5 +27,9 @@ __all__ = [
     "AcademicPaperSpecialist",
     "MedPaperAssistantSpecialist",
     "SystematicReviewDiscussionSpecialist",
-    "MedicalWriterAgent"
+    "ObservationalStatsWriterSpecialist",
+    "ThesisConsistencyKeeperSpecialist",
+    "DesignAuditorSpecialist",
+    "VivaExaminerSpecialist",
+    "MedicalWriterAgent",
 ]

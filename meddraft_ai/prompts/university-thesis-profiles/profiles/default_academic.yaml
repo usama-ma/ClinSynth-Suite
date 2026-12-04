@@ -1,0 +1,55 @@
+# Neutral Master's / PhD thesis profile. Copy into your project as
+# university_profile.yaml (init-project does this) and edit to match your
+# institution's official thesis guide.
+profile_id: default_academic
+institution: "Generic University"
+degree_levels: ["Master's", "PhD"]
+citation_style: APA
+language:
+  body: en
+  abstracts: [en]
+  rtl_abstract_skill: null
+front_matter:
+  - Title page
+  - Declaration of originality
+  - Approval / supervision page
+  - Acknowledgements
+  - Abstract (English)
+  - Table of contents
+  - List of tables
+  - List of figures
+  - List of abbreviations
+chapters:
+  - id: chapter_1
+    title: Introduction
+    tense: present
+    word_target: 3000
+  - id: chapter_2
+    title: Literature Review
+    tense: present for established knowledge, past for specific studies
+    word_target: 8000
+  - id: chapter_3
+    title: Materials and Methods
+    tense: past
+    word_target: 5000
+  - id: chapter_4
+    title: Results
+    tense: past
+    word_target: 5000
+  - id: chapter_5
+    title: Discussion, Conclusions and Recommendations
+    tense: present for interpretation, past for own findings
+    word_target: 6000
+back_matter:
+  - References
+  - Appendices
+formatting:
+  font: Times New Roman
+  font_size_pt: 12
+  line_spacing: 1.5
+  margins_cm: {top: 2.5, bottom: 2.5, left: 3.0, right: 2.5}
+  page_numbering: "Roman numerals for front matter, Arabic numerals from Chapter 1"
+rules:
+  - Number tables and figures consecutively across the whole thesis (Table 1, Table 2, ...), never restarting per chapter unless the institution requires chapter-prefixed numbering.
+  - Define each abbreviation at first use in the main text and list it in the List of Abbreviations.
+  - Objectives stated in Chapter 1 must be answered, in the same order, in Chapter 5.
