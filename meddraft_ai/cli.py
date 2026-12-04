@@ -182,7 +182,228 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sr_brief.add_argument("--out", default=None, help="Write to this file instead of stdout.")
 
+    # Stage 0 Mini-Covidence Screening Suite (`screen`)
+    scr = sub.add_parser(
+        "screen",
+        help="Stage 0 Mini-Covidence screening engine (SQLite, 4-pass dedup, active learning, Kappa, PRISMA CSV pack).",
+    )
+    scr_sub = scr.add_subparsers(dest="screen_command")
+
+    scr_imp = scr_sub.add_parser("import", help="Import database/register or Covidence/Rayyan/DistillerSR/Zotero exports.")
+    scr_imp.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_imp.add_argument("files", nargs="+", help="Export files (.nbib, .ris, .csv, .json, .bib).")
+    scr_imp.add_argument("--source-name", default=None, help="Override source_name.")
+    scr_imp.add_argument("--source-type", default=None, choices=["database", "register", "other"], help="Override source_type.")
+    scr_imp.add_argument("--tool", default=None, choices=["covidence", "rayyan", "distillersr", "zotero"], help="Import via external tool bridge.")
+    scr_imp.add_argument("--preserve-decisions", action="store_true", help="Preserve prior screening decisions from Covidence/Rayyan/DistillerSR.")
+    scr_imp.add_argument("--pdf-root", default=None, help="Base folder for resolving Zotero attached PDFs.")
+
+    scr_dedup = scr_sub.add_parser("dedup", help="Run 4-pass ASySD/Covidence/Rayyan deduplication on screening.db.")
+    scr_dedup.add_argument("--db", required=True, help="Path to screening.db.")
+
+    scr_pilot = scr_sub.add_parser("pilot", help="Select a CADIMA pilot sample and/or evaluate Cohen's Kappa.")
+    scr_pilot.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_pilot.add_argument("--n", type=int, default=50, help="Pilot sample size (50-100 recommended).")
+    scr_pilot.add_argument("--seed", type=int, default=42, help="Random seed for deterministic sampling.")
+    scr_pilot.add_argument("--kappa", action="store_true", help="Compute Cohen's Kappa across pilot records.")
+    scr_pilot.add_argument("--threshold", type=float, default=0.75, help="Kappa pass threshold (default 0.75).")
+
+    scr_prio = scr_sub.add_parser("prioritize", help="Prioritize unscreened records using ASReview CPU TF-IDF.")
+    scr_prio.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_prio.add_argument("--model-config", default="elas_u3", help="ASReview configuration (elas_u3 or elas_u4).")
+
+    scr_ex_r2 = scr_sub.add_parser("export-r2", help="Export strictly blind Reviewer 2 CSV.")
+    scr_ex_r2.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_ex_r2.add_argument("--out", required=True, help="Output CSV path.")
+    scr_ex_r2.add_argument("--pilot-only", action="store_true", help="Export only pilot-flagged records.")
+
+    scr_im_r2 = scr_sub.add_parser("import-r2", help="Import blind Reviewer 2 CSV back into screening.db.")
+    scr_im_r2.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_im_r2.add_argument("--csv", required=True, help="Path to reviewer_2_blind.csv.")
+
+    scr_conf = scr_sub.add_parser("export-conflicts", help="Export conflicts-only CSV for adjudication.")
+    scr_conf.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_conf.add_argument("--out", required=True, help="Output conflicts_to_resolve.csv path.")
+
+    scr_ai = scr_sub.add_parser("ai-screen", help="Run high-recall EXTRACTION_MODEL batch screening.")
+    scr_ai.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_ai.add_argument("--pico", required=True, help="PICO criteria string or path to criteria text file.")
+    scr_ai.add_argument("--mode", default="ai_reviewer_2", choices=["ai_reviewer_2", "tail_screen"])
+    scr_ai.add_argument("--limit", type=int, default=None, help="Optional max records to process.")
+
+    scr_audit = scr_sub.add_parser("export-audit", help="Export all 8 human-audit CSVs and check PRISMA balance.")
+    scr_audit.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_audit.add_argument("--audit-dir", required=True, help="Target audit_exports directory.")
+    scr_audit.add_argument("--framework", default="prisma2020", choices=["prisma2020", "prisma_scr", "prior"])
+    scr_audit.add_argument("--strict", action="store_true", help="Require zero pending T/A and full-text records.")
+
+    scr_sync = scr_sub.add_parser("sync-overrides", help="Ingest human edits from audit CSVs back into screening.db.")
+    scr_sync.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_sync.add_argument("--audit-dir", default=None, help="Path to audit_exports directory.")
+    scr_sync.add_argument("--csv", default=None, help="Single audit CSV file to sync.")
+    scr_sync.add_argument("--strict-verified", action="store_true", help="Require human_verified=1 and exit 1 if downstream is blocked.")
+
+    scr_ui = scr_sub.add_parser("ui", help="Launch local Streamlit Stage 0 screening UI.")
+    scr_ui.add_argument("--db", required=True, help="Path to screening.db.")
+    scr_ui.add_argument("--port", type=int, default=8501, help="Streamlit server port.")
+
+    # Top-level `sync-overrides` shortcut required by the two-way CSV audit firewall
+    top_sync = sub.add_parser("sync-overrides", help="Ingest human CSV overrides back into screening.db before downstream drafting.")
+    top_sync.add_argument("--db", required=True, help="Path to screening.db.")
+    top_sync.add_argument("--audit-dir", default=None, help="Path to audit_exports directory.")
+    top_sync.add_argument("--csv", default=None, help="Single audit CSV file to sync.")
+    top_sync.add_argument("--strict-verified", action="store_true", help="Require human_verified=1 and exit 1 if downstream is blocked.")
+
     return parser
+
+
+def _run_sync_overrides(args: argparse.Namespace) -> int:
+    from meddraft_ai.screening.audit_sync import sync_audit_directory, sync_csv_file
+    from meddraft_ai.screening.db import ScreeningDB
+
+    try:
+        db = ScreeningDB(args.db)
+        if args.csv:
+            report = sync_csv_file(
+                db, args.csv, require_human_verified=args.strict_verified
+            )
+        elif args.audit_dir:
+            report = sync_audit_directory(
+                db, args.audit_dir, require_human_verified=args.strict_verified
+            )
+        else:
+            default_dir = Path(args.db).parent / "audit_exports"
+            report = sync_audit_directory(
+                db, default_dir, require_human_verified=args.strict_verified
+            )
+        print(json.dumps({"success": True, **report.to_dict()}, indent=2))
+        if args.strict_verified and not report.downstream_ready:
+            return 1
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_screen(args: argparse.Namespace) -> int:
+    from meddraft_ai.integrations.import_bridge import import_external_into_db
+    from meddraft_ai.screening.active_screener import (
+        AIBatchScreener,
+        ActiveLearningPrioritizer,
+        evaluate_pilot_kappa,
+        export_conflicts_csv,
+        export_reviewer2_blind_csv,
+        import_reviewer2_blind_csv,
+        select_pilot_sample,
+    )
+    from meddraft_ai.screening.db import ScreeningDB
+    from meddraft_ai.screening.deduplicator import run_deduplication_on_db
+    from meddraft_ai.screening.importers import import_file_into_db
+    from meddraft_ai.screening.prisma_exporter import export_audit_pack
+
+    if args.screen_command == "sync-overrides":
+        return _run_sync_overrides(args)
+
+    try:
+        db = ScreeningDB(args.db)
+        if args.screen_command == "import":
+            inserted: list[int] = []
+            for fpath in args.files:
+                if args.tool:
+                    inserted.extend(
+                        import_external_into_db(
+                            db,
+                            args.tool,
+                            fpath,
+                            preserve_decisions=args.preserve_decisions,
+                            pdf_root=args.pdf_root,
+                        )
+                    )
+                else:
+                    inserted.extend(
+                        import_file_into_db(
+                            db,
+                            fpath,
+                            source_name=args.source_name,
+                            source_type=args.source_type,
+                        )
+                    )
+            print(json.dumps({"success": True, "imported_count": len(inserted)}, indent=2))
+            return 0
+
+        if args.screen_command == "dedup":
+            res = run_deduplication_on_db(db)
+            print(json.dumps({"success": True, "stats": res.stats}, indent=2))
+            return 0
+
+        if args.screen_command == "pilot":
+            chosen = select_pilot_sample(db, n=args.n, seed=args.seed)
+            payload: dict[str, object] = {"success": True, "pilot_count": len(chosen), "pilot_ids": chosen}
+            if args.kappa:
+                payload["kappa_report"] = evaluate_pilot_kappa(db, threshold=args.threshold)
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        if args.screen_command == "prioritize":
+            ranked = ActiveLearningPrioritizer(model_config=args.model_config).prioritize(db)
+            print(json.dumps({"success": True, "ranked_count": len(ranked)}, indent=2))
+            return 0
+
+        if args.screen_command == "export-r2":
+            out = export_reviewer2_blind_csv(db, args.out, pilot_only=args.pilot_only)
+            print(json.dumps({"success": True, "path": str(out)}, indent=2))
+            return 0
+
+        if args.screen_command == "import-r2":
+            res = import_reviewer2_blind_csv(db, args.csv)
+            print(json.dumps({"success": True, **res}, indent=2))
+            return 0
+
+        if args.screen_command == "export-conflicts":
+            out = export_conflicts_csv(db, args.out)
+            print(json.dumps({"success": True, "path": str(out)}, indent=2))
+            return 0
+
+        if args.screen_command == "ai-screen":
+            pico_path = Path(args.pico)
+            pico_text = pico_path.read_text(encoding="utf-8") if pico_path.is_file() else args.pico
+            screener = AIBatchScreener(pico_criteria=pico_text)
+            res = screener.screen_db(db, mode=args.mode, limit=args.limit)
+            print(json.dumps({"success": True, "screened_count": len(res), "results": res}, indent=2))
+            return 0
+
+        if args.screen_command == "export-audit":
+            paths = export_audit_pack(
+                db,
+                args.audit_dir,
+                framework=args.framework,
+                strict=args.strict,
+            )
+            print(json.dumps({"success": True, "files": {k: str(v) for k, v in paths.items()}}, indent=2))
+            return 0
+
+        if args.screen_command == "ui":
+            import subprocess
+            ui_file = Path(__file__).resolve().parent / "screening" / "ui_app.py"
+            cmd = [
+                sys.executable,
+                "-m",
+                "streamlit",
+                "run",
+                str(ui_file),
+                "--server.port",
+                str(args.port),
+                "--",
+                "--db",
+                str(args.db),
+            ]
+            return subprocess.call(cmd)
+
+        print(json.dumps({"error": "No screen subcommand given."}, indent=2))
+        return 1
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
 
 
 def _run_sr(args: argparse.Namespace) -> int:
@@ -271,9 +492,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "sr":
         return _run_sr(args)
+    if args.command == "screen":
+        return _run_screen(args)
+    if args.command == "sync-overrides":
+        return _run_sync_overrides(args)
 
     if args.command != "refs":
-        print(json.dumps({"error": "Unknown command. Use 'refs' or 'sr'."}, indent=2))
+        print(json.dumps({"error": "Unknown command. Use 'refs', 'sr', 'screen', or 'sync-overrides'."}, indent=2))
         return 1
 
     try:

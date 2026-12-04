@@ -38,7 +38,7 @@ class FullTextScreener:
 
     def __init__(self, pico_criteria: str):
         self.pico_criteria = pico_criteria
-        self.llm = LLMClient()
+        self.llm = LLMClient(default_stage="fulltext_screening")
 
     def get_system_prompt(self) -> str:
         return (

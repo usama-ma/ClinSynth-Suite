@@ -10,13 +10,30 @@ from meddraft_ai.core.llm_client import LLMClient
 logger = logging.getLogger(__name__)
 
 class BaseSpecialist:
-    def __init__(self, name: str, folder_keywords: list, priority_keywords: list | None = None):
+    def __init__(
+        self,
+        name: str,
+        folder_keywords: list,
+        priority_keywords: list | None = None,
+        study_router=None,
+        default_stage: str = "writing",
+    ):
         self.name = name
         self.folder_keywords = folder_keywords
         self.priority_keywords = priority_keywords or []
+        self.study_router = study_router
         self.config = get_config()
         self.registry = SkillRegistry().load()
-        self.llm = LLMClient()
+        self.llm = LLMClient(default_stage=default_stage)
+
+    def _is_skill_blocked(self, rel_or_abs_path: str, skill_name: str = "") -> bool:
+        if self.study_router is None:
+            return False
+        if self.study_router.is_skill_blocked(rel_or_abs_path):
+            return True
+        if skill_name and self.study_router.is_skill_blocked(skill_name):
+            return True
+        return False
 
     def _read_prompt_file(self, file_path: str) -> str:
         try:
@@ -41,7 +58,7 @@ class BaseSpecialist:
                 return content[:5000].strip()
             except OSError as err:
                 logger.error("Cannot read preamble file %s: %s", preamble_path, err)
-        return "Core Persona: MedDraft_AI Medical Research Assistant (Zero-Hallucination Policy enabled)."
+        return "Core Persona: ClinSynth-Suite Medical Research Assistant (Zero-Hallucination Policy enabled)."
 
     def load_context(self, task_hint: str = None) -> str:
         MAX_CONTEXT_CHARS = 60000
@@ -71,6 +88,8 @@ class BaseSpecialist:
             for reg_skill in self.registry.skills:
                 norm = reg_skill["abs_path"].replace("\\", "/")
                 if frag not in norm or norm in loaded_paths:
+                    continue
+                if self._is_skill_blocked(reg_skill.get("rel_path", norm), reg_skill.get("name", "")):
                     continue
                 content = self._read_prompt_file(reg_skill["abs_path"])
                 if not content:
@@ -108,12 +127,16 @@ class BaseSpecialist:
                         wanted.append(skill_name)
                 budgeted = 0
                 for skill in wanted:
+                    if self._is_skill_blocked(skill, skill):
+                        continue
                     frag = next((f for f in own_frags if skill in f), None)
                     if frag is None:
                         continue
                     for reg_skill in self.registry.skills:
                         norm = reg_skill["abs_path"].replace("\\", "/")
                         if frag in norm and norm not in loaded_paths:
+                            if self._is_skill_blocked(reg_skill.get("rel_path", norm), reg_skill.get("name", "")):
+                                continue
                             content = self._read_prompt_file(reg_skill["abs_path"])
                             if not content:
                                 continue
@@ -132,6 +155,8 @@ class BaseSpecialist:
             if not any(kw in path_str for kw in self.folder_keywords):
                 continue
             if skill["abs_path"] in loaded_paths:
+                continue
+            if self._is_skill_blocked(skill.get("rel_path", path_str), skill.get("name", "")):
                 continue
             skill_path = Path(skill["abs_path"])
             folder = skill_path.parent
@@ -180,7 +205,7 @@ class BaseSpecialist:
 
 
 class CoreWriterSpecialist(BaseSpecialist):
-    def __init__(self):
+    def __init__(self, study_router=None):
         super().__init__("CORE_WRITER", [
             "agent_instructions",
             "sciwrite",
@@ -196,17 +221,23 @@ class CoreWriterSpecialist(BaseSpecialist):
             "review-article-architecture/SKILL.md",
             "paper-bootstrap/SKILL.md",
             "draft-marker-discipline/SKILL.md",
-        ])
+        ], study_router=study_router, default_stage="writing")
 
 
 class HumanizerSpecialist(BaseSpecialist):
     """
     Applied as an on-demand post-processing pass over full manuscript drafts.
-    Incorporate Dr. Noora Noureldin's writing style markers and anti-AI clichés.
-    Loads context from both humanizer_noora and humanizer-main prompt directories.
+    Defaults to neutral ``humanizer_general.md`` unless overridden to ``noora``
+    in ``study_spec.json`` (or ``humanizer_profile='noora'``).
     """
-    def __init__(self):
-        super().__init__("HUMANIZER", ["humanizer_noora", "humanizer_general", "humanizer-main"])
+    def __init__(self, study_router=None, humanizer_profile: str | None = None):
+        if study_router is not None:
+            keywords = study_router.resolve_humanizer_keywords()
+        elif (humanizer_profile or "").strip().lower() == "noora":
+            keywords = ["humanizer_noora", "humanizer_general", "humanizer-main"]
+        else:
+            keywords = ["humanizer_general"]
+        super().__init__("HUMANIZER", keywords, study_router=study_router, default_stage="humanize")
 
     def humanize(self, full_manuscript_text: str) -> str:
         # Presentation (console output) belongs to the CLI layer; this method
@@ -220,7 +251,7 @@ class HumanizerSpecialist(BaseSpecialist):
 
 
 class VerifierAndStatsSpecialist(BaseSpecialist):
-    def __init__(self):
+    def __init__(self, study_router=None):
         super().__init__("VERIFIER_AND_STATS", [
             "doi_reference_validator",
             "apa_reporting",
@@ -233,11 +264,11 @@ class VerifierAndStatsSpecialist(BaseSpecialist):
             "data-availability/SKILL.md",
             # SR/MA Discussion gate: GRADE calibration, outcome coverage, prose bans.
             "systematic-review-discussion/SKILL.md",
-        ])
+        ], study_router=study_router, default_stage="audit")
 
 
 class ProofReaderSpecialist(BaseSpecialist):
-    def __init__(self):
+    def __init__(self, study_router=None):
         super().__init__("PROOF_READER", [
             "proofreading",
             "sciwrite",
@@ -248,7 +279,7 @@ class ProofReaderSpecialist(BaseSpecialist):
             "scientific-prose-style/SKILL.md",
             "anti-defensive-writing/SKILL.md",
             "write-scientific-manuscript/SKILL.md",
-        ])
+        ], study_router=study_router, default_stage="proofreading")
 
 
 class ReferencesSpecialist(BaseSpecialist):
@@ -299,16 +330,16 @@ class RebuttalSpecialist(BaseSpecialist):
     Loaded automatically whenever the task text carries rebuttal signals
     (see SkillRegistry auto-routing for rebuttal-response / paper-reviewer).
     """
-    def __init__(self):
+    def __init__(self, study_router=None):
         super().__init__("REBUTTAL", [
             "rebuttal-response/SKILL.md",
             "paper-reviewer/SKILL.md",
-        ])
+        ], study_router=study_router, default_stage="rebuttal")
 
 
 class MedPaperAssistantSpecialist(BaseSpecialist):
-    def __init__(self):
-        super().__init__("MED_PAPER_ASSISTANT", ["med_paper_assistant", "medical_research_skills"])
+    def __init__(self, study_router=None):
+        super().__init__("MED_PAPER_ASSISTANT", ["med_paper_assistant", "medical_research_skills"], study_router=study_router, default_stage="writing")
 
 
 class SystematicReviewDiscussionSpecialist(BaseSpecialist):
@@ -321,7 +352,7 @@ class SystematicReviewDiscussionSpecialist(BaseSpecialist):
     direct use by tooling and tests.
     """
 
-    def __init__(self):
+    def __init__(self, study_router=None):
         super().__init__(
             "SYSTEMATIC_REVIEW_DISCUSSION",
             [
@@ -333,6 +364,8 @@ class SystematicReviewDiscussionSpecialist(BaseSpecialist):
             # The core pack is the contract; load it before any supporting pack
             # so walk order and the 60k budget cannot evict it.
             priority_keywords=["systematic-review-discussion/SKILL.md"],
+            study_router=study_router,
+            default_stage="discussion",
         )
 
     def draft(self, study_brief: str) -> str:

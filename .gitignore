@@ -30,6 +30,13 @@ pdf_extractions/
 # Local research project data (input to --project-dir)
 projects/
 project_data/
+audit_exports/
+
+# Local SQLite screening & state databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
 
 # Ad-hoc scratch material (one-off drafts, extracted texts, build scripts)
 scratch/

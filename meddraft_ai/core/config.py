@@ -23,6 +23,8 @@ class Config:
     SIMPLE_API_KEY: str = field(default_factory=lambda: os.getenv("SIMPLE_API_KEY", os.getenv("OPENAI_API_KEY", "")))
     SIMPLE_BASE_URL: str = field(default_factory=lambda: os.getenv("SIMPLE_BASE_URL", "https://api.openai.com/v1"))
     SIMPLE_MODEL: str = field(default_factory=lambda: os.getenv("SIMPLE_MODEL", "gpt-4o"))
+    EXTRACTION_MODEL: str = field(default_factory=lambda: os.getenv("EXTRACTION_MODEL", "gemini-3.8-flash"))
+    WRITING_MODEL: str = field(default_factory=lambda: os.getenv("WRITING_MODEL", "gemini-4-neon"))
     
     # --- Dual Provider Configuration ---
     MAIN_PROVIDER: str = field(default_factory=lambda: os.getenv("MAIN_PROVIDER", "opencode"))

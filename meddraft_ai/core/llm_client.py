@@ -8,6 +8,7 @@ import requests
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
 
 from meddraft_ai.core.config import get_config
+from meddraft_ai.core.model_router import ModelRouter
 from meddraft_ai.core.provider_router import ProviderRouter
 
 logger = logging.getLogger(__name__)
@@ -34,12 +35,17 @@ class LLMClient:
     Unified LLM Client supporting both single OpenAI-compatible provider mode and dual-provider routing.
     """
 
-    def __init__(self):
+    def __init__(self, default_stage: Optional[str] = None):
         self.config = get_config()
         self.router = ProviderRouter()
+        self.model_router = ModelRouter(self.config)
+        self.default_stage = default_stage
         # Compatibility shims for screening modules expecting these attributes
         self.api_type = self.config.LLM_PROVIDER or "openai_compatible"
-        self.model_name = self.config.SIMPLE_MODEL or self.config.MAIN_MODEL or "gpt-4o-mini"
+        if (self.config.LLM_PROVIDER or "").lower() == "dual":
+            self.model_name = self.config.MAIN_MODEL or "gpt-4o-mini"
+        else:
+            self.model_name = self.model_router.select_model(default_stage)
 
     @retry(
         retry=retry_if_exception(_is_retryable_failure),
@@ -47,8 +53,21 @@ class LLMClient:
         wait=wait_exponential(multiplier=1, min=2, max=10),
         reraise=True,
     )
-    def query(self, system_prompt: str, user_prompt: str, image_path: Optional[str] = None) -> str:
-        route_info = self.router.route(user_prompt, image_path)
+    def query(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_path: Optional[str] = None,
+        stage: Optional[str] = None,
+        model_override: Optional[str] = None,
+    ) -> str:
+        effective_stage = stage if stage is not None else self.default_stage
+        route_info = self.router.route(
+            user_prompt,
+            image_path,
+            stage=effective_stage,
+            model_override=model_override,
+        )
         
         # Dual-provider: Vision via Ollama
         if route_info.get("is_vision") and route_info.get("provider") == "ollama":
@@ -64,13 +83,21 @@ class LLMClient:
         response_model: Type[T],
         temperature: float = 0.0,
         image_paths: Optional[list[str]] = None,
+        stage: Optional[str] = None,
+        model_override: Optional[str] = None,
     ) -> T:
         """Queries LLM and returns validated Pydantic model with automatic fallback and vision support."""
         primary_image = image_paths[0] if image_paths else None
-        route_info = self.router.route(user_prompt, primary_image)
+        effective_stage = stage or self.default_stage or "extraction"
+        route_info = self.router.route(
+            user_prompt,
+            primary_image,
+            stage=effective_stage,
+            model_override=model_override,
+        )
         base_url = route_info.get("base_url") or self.config.SIMPLE_BASE_URL
         api_key = route_info.get("api_key") or self.config.SIMPLE_API_KEY or os.getenv("OPENAI_API_KEY", "")
-        model = route_info.get("model") or self.config.SIMPLE_MODEL
+        model = route_info.get("model") or self.model_router.select_model(effective_stage)
 
         # If routed to vision provider (e.g. Ollama vision), use query() with schema prompt
         if route_info.get("is_vision") and route_info.get("provider") == "ollama":
@@ -219,7 +246,13 @@ class LLMClient:
         data = resp.json()
         return data.get("response", "")
 
-    def run_parallel_screening(self, tasks: list[tuple[str, str, bool]], max_workers: int = 5) -> list[str]:
+    def run_parallel_screening(
+        self,
+        tasks: list[tuple[str, str, bool]],
+        max_workers: int = 5,
+        stage: Optional[str] = "screening",
+        model_override: Optional[str] = None,
+    ) -> list[str]:
         """Parallel wrapper for screener modules. Executes query() concurrently."""
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -227,7 +260,12 @@ class LLMClient:
 
         def _call(idx: int, sys_p: str, usr_p: str) -> tuple[int, str]:
             try:
-                out = self.query(sys_p, usr_p)
+                out = self.query(
+                    sys_p,
+                    usr_p,
+                    stage=stage,
+                    model_override=model_override,
+                )
                 return idx, out
             except Exception as e:
                 logger.error(f"LLM screening task {idx} failed: {e}")

@@ -1,6 +1,33 @@
 from .config import get_config, Config
 from .llm_client import LLMClient
+from .model_router import ModelRouter, EXTRACTION_STAGES, WRITING_STAGES
 from .provider_router import ProviderRouter
 from .skill_registry import SkillRegistry
+from .study_router import (
+    SUPPORTED_STUDY_TYPES,
+    STRUCTURED_STUDY_TYPES,
+    StudyRouter,
+    StudySpec,
+    normalize_section_name,
+    normalize_study_type,
+)
+from .thesis_state import ThesisState, ThesisStateManager
 
-__all__ = ["get_config", "Config", "LLMClient", "ProviderRouter", "SkillRegistry"]
+__all__ = [
+    "get_config",
+    "Config",
+    "LLMClient",
+    "ModelRouter",
+    "EXTRACTION_STAGES",
+    "WRITING_STAGES",
+    "ProviderRouter",
+    "SkillRegistry",
+    "SUPPORTED_STUDY_TYPES",
+    "STRUCTURED_STUDY_TYPES",
+    "StudyRouter",
+    "StudySpec",
+    "normalize_section_name",
+    "normalize_study_type",
+    "ThesisState",
+    "ThesisStateManager",
+]

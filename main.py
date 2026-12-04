@@ -19,6 +19,8 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
 
 from meddraft_ai.core.config import get_config
+from meddraft_ai.core.study_router import StudyRouter
+from meddraft_ai.core.thesis_state import ThesisStateManager
 from meddraft_ai.search.research_orchestrator import ResearchOrchestrator
 from meddraft_ai.extraction.pdf_reader import PDFReader
 from meddraft_ai.agents.specialists import (
@@ -164,11 +166,13 @@ def verify_and_report_references(draft: str, report_path: Path) -> tuple[int, li
 @click.command()
 @click.option("--topic", default="", help="The medical topic or research question to write about.")
 @click.option("--type", "manuscript_type", default="manuscript", type=click.Choice([
-    "manuscript", "thesis", "dissertation", "systematic-review", "narrative-review",
-    "scoping-review", "meta-analysis", "protocol", "grant-proposal", "clinical-report"
+    "manuscript", "thesis", "dissertation", "systematic-review", "umbrella-review",
+    "narrative-review", "scoping-review", "cross-sectional", "meta-analysis",
+    "protocol", "grant-proposal", "clinical-report"
 ]), help="Type of document to generate.")
 @click.option("--sections", default="all", help="Comma-separated list of sections to generate, or 'all'.")
-@click.option("--humanize", is_flag=True, default=False, help="Enable Dr. Noora's on-demand humanization pass after drafting.")
+@click.option("--chapter", default=None, help="Draft and checkpoint a single thesis chapter into thesis_state.json.")
+@click.option("--humanize", is_flag=True, default=False, help="Enable on-demand humanization pass (neutral humanizer_general.md by default unless overridden in study_spec.json).")
 @click.option("--search-depth", default=10, type=int, help="Number of studies per database to retrieve.")
 @click.option("--citation-style", default="Harvard", type=click.Choice(["Harvard", "Vancouver"]), help="Citation style.")
 @click.option("--output-dir", default="./outputs", help="Output directory path.")
@@ -184,7 +188,7 @@ def verify_and_report_references(draft: str, report_path: Path) -> tuple[int, li
 @click.option("--reuse-extraction", is_flag=True, default=False, help="Reuse existing extraction if JSON exists.")
 @click.option("--coverage", "coverage_path", default=None, help="Output path for coverage.json.")
 @click.option("--strict-coverage", is_flag=True, default=False, help="Fail if any section or content page is missing.")
-@click.option("--project-dir", default=None, help="Directory containing protocol, results, and discussion notes.")
+@click.option("--project-dir", default=None, help="Directory containing protocol, study_spec.json, results, and discussion notes.")
 @click.option("--sr-require", multiple=True, help="Outcome label that the SR/MA Discussion audit must find (repeatable).")
 @click.option("--provider", default=None, type=click.Choice(["dual", "simple"]), help="LLM provider mode.")
 @click.option("--verbose", is_flag=True, default=False, help="Enable verbose log output.")
@@ -192,6 +196,7 @@ def main(
     topic: str,
     manuscript_type: str,
     sections: str,
+    chapter: str,
     humanize: bool,
     search_depth: int,
     citation_style: str,
@@ -214,7 +219,7 @@ def main(
     verbose: bool
 ):
     """
-    MedDraft_AI: Production-Ready Standalone Medical Research Writing Platform.
+    ClinSynth-Suite (derived from MedDraft_AI): Local-First Medical Research & Evidence-Synthesis Platform.
     """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -238,7 +243,7 @@ def main(
             return
 
         console.print(Panel.fit(
-            f"[bold cyan]MedDraft_AI — Zero-Hallucination Study Extractor[/bold cyan]\n"
+            f"[bold cyan]ClinSynth-Suite — Zero-Hallucination Study Extractor[/bold cyan]\n"
             f"Target PDF: [yellow]{target_pdf.name}[/yellow]",
             border_style="cyan"
         ))
@@ -260,7 +265,7 @@ def main(
         )
         from meddraft_ai.core.llm_client import LLMClient
 
-        llm = LLMClient()
+        llm = LLMClient(default_stage="extraction")
         engine = ExtractionEngine(target_pdf, output_dir=out_path)
         extraction_result = engine.process_pdf_full()
         bundle = extraction_result["bundle"]
@@ -342,18 +347,6 @@ def main(
 
         return
 
-    if not topic:
-        topic = click.prompt("Research topic/question")
-
-    console.print(Panel.fit(
-        f"[bold cyan]MedDraft_AI — Automated Medical Writing Platform[/bold cyan]\n"
-        f"Topic: [yellow]{topic}[/yellow] | Type: [green]{manuscript_type}[/green] | Humanize: [magenta]{humanize}[/magenta]",
-        border_style="cyan"
-    ))
-
-    evidence_summary = ""
-    sr_mode = manuscript_type in ("systematic-review", "meta-analysis")
-
     # Use the PDF's parent as the project directory when available. This keeps
     # the documented PDF command useful even when the source PDF is accompanied
     # by extracted Markdown files rather than being present locally.
@@ -362,6 +355,31 @@ def main(
         candidate = Path(pdf_input).parent
         if candidate.exists():
             project_path = candidate
+
+    fallback_type = (
+        "narrative" if manuscript_type in ("protocol", "grant-proposal") else manuscript_type
+    )
+    study_router = StudyRouter.from_project_dir(project_path, fallback_type=fallback_type)
+    if study_router.spec.extraction_model:
+        config.EXTRACTION_MODEL = study_router.spec.extraction_model
+    if study_router.spec.writing_model:
+        config.WRITING_MODEL = study_router.spec.writing_model
+
+    if not topic:
+        topic = study_router.spec.title or click.prompt("Research topic/question")
+
+    console.print(Panel.fit(
+        f"[bold cyan]ClinSynth-Suite — Automated Medical Research & Evidence-Synthesis Platform[/bold cyan]\n"
+        f"Topic: [yellow]{topic}[/yellow] | Study: [green]{study_router.spec.study_type}[/green] "
+        f"({study_router.spec.reporting_guideline}) | Humanize: [magenta]{humanize} ({study_router.spec.humanizer_profile})[/magenta]",
+        border_style="cyan"
+    ))
+
+    evidence_summary = ""
+    sr_mode = (
+        study_router.spec.study_type in ("systematic", "umbrella")
+        and study_router.is_skill_allowed("systematic-review-discussion")
+    )
 
     project_context = ""
     evidence_manifest = ""
@@ -382,38 +400,70 @@ def main(
                 f"across {len(inventory.categories)} categories."
             )
 
-    # --- Step 1: Deep Literature Search ---
-    console.print("\n[bold blue]Phase 1: Multi-Stage Literature Search[/bold blue]")
-    orchestrator = ResearchOrchestrator()
-    with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), transient=True) as progress:
-        progress.add_task("Querying PubMed, ScienceDirect, Scholar, CrossRef...", total=None)
-        papers = orchestrator.deep_search(topic, limit=search_depth)
-    
-    console.print(f"  Found and deduplicated [green]{len(papers)}[/green] relevant studies.")
-    
-    evidence_parts = []
-    for idx, p in enumerate(papers[:5], start=1):
-        evidence_parts.append(f"{idx}. {p.get('title')} ({p.get('year')}) - {p.get('journal')} [DOI: {p.get('doi')}]")
-    evidence_summary = "\n".join(evidence_parts)
+    if chapter:
+        section_list = [chapter]
+    elif sections == "all" and study_router.spec.study_type in ("thesis", "systematic", "umbrella") and project_context:
+        # These document types are source-grounded: never regenerate protocol
+        # or Results text from memory when the authoritative files are present.
+        section_list = ["Discussion", "References"]
+    elif sections == "all":
+        section_list = [
+            "Title and Abstract", "Introduction", "Literature Review",
+            "Methodology", "Results", "Discussion", "Conclusion & Future Work"
+        ]
+    else:
+        section_list = [s.strip() for s in sections.split(",") if s.strip()]
 
-    # --- Step 1b: Automatic ClinicalTrials.gov enrichment ---
-    # The medical-clinicaltrials skill routes itself: bounded lookup only when
-    # the topic carries clinical signals (trial/phase/randomized/NCT...).
-    try:
-        from meddraft_ai.search.clinicaltrials import should_include_trials
-        if should_include_trials(topic):
-            trials = orchestrator.search_trials(query=topic, limit=5)
-            console.print(f"  Found [green]{len(trials)}[/green] registered trial(s) on ClinicalTrials.gov.")
-            for t in trials:
-                evidence_parts.append(
-                    f"T. {t.get('title')} [{t.get('phase')}; {t.get('status')}] "
-                    f"NCT: {t.get('nct_id')} {t.get('url')}"
-                )
-            evidence_summary = "\n".join(evidence_parts)
-        else:
-            console.print("  No clinical-trial signals in topic; skipping ClinicalTrials.gov lookup.")
-    except Exception as exc:
-        console.print(f"  [yellow]ClinicalTrials.gov lookup skipped: {exc}[/yellow]")
+    thesis_state_mgr: ThesisStateManager | None = None
+    if chapter or study_router.spec.study_type == "thesis":
+        thesis_root = project_path if (project_path and project_path.is_dir()) else out_path
+        thesis_state_mgr = ThesisStateManager(
+            thesis_root,
+            thesis_title=study_router.spec.title or topic,
+        )
+
+    allowed_search_secs, locked_search_secs = study_router.partition_sections_for_search(section_list)
+    if locked_search_secs:
+        console.print(
+            f"  [yellow]Section-Level Search Lock active for {study_router.spec.study_type}: "
+            f"web search hard-locked OFF for {', '.join(locked_search_secs)}[/yellow]"
+        )
+
+    # --- Step 1: Deep Literature Search (subject to Section-Level Search Lock) ---
+    if allowed_search_secs:
+        console.print("\n[bold blue]Phase 1: Multi-Stage Literature Search[/bold blue]")
+        orchestrator = ResearchOrchestrator()
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), transient=True) as progress:
+            progress.add_task("Querying PubMed, ScienceDirect, Scholar, CrossRef...", total=None)
+            papers = orchestrator.deep_search(topic, limit=search_depth)
+
+        console.print(f"  Found and deduplicated [green]{len(papers)}[/green] relevant studies.")
+
+        evidence_parts = []
+        for idx, p in enumerate(papers[:5], start=1):
+            evidence_parts.append(f"{idx}. {p.get('title')} ({p.get('year')}) - {p.get('journal')} [DOI: {p.get('doi')}]")
+        evidence_summary = "\n".join(evidence_parts)
+
+        # --- Step 1b: Automatic ClinicalTrials.gov enrichment ---
+        try:
+            from meddraft_ai.search.clinicaltrials import should_include_trials
+            if should_include_trials(topic):
+                trials = orchestrator.search_trials(query=topic, limit=5)
+                console.print(f"  Found [green]{len(trials)}[/green] registered trial(s) on ClinicalTrials.gov.")
+                for t in trials:
+                    evidence_parts.append(
+                        f"T. {t.get('title')} [{t.get('phase')}; {t.get('status')}] "
+                        f"NCT: {t.get('nct_id')} {t.get('url')}"
+                    )
+                evidence_summary = "\n".join(evidence_parts)
+            else:
+                console.print("  No clinical-trial signals in topic; skipping ClinicalTrials.gov lookup.")
+        except Exception as exc:
+            console.print(f"  [yellow]ClinicalTrials.gov lookup skipped: {exc}[/yellow]")
+    else:
+        console.print(
+            "\n[bold yellow]Phase 1: Literature Search Skipped (Hard-locked OFF for requested structured sections)[/bold yellow]"
+        )
 
     # --- Step 2: PDF Ingestion (if provided) ---
     if pdf_input and Path(pdf_input).exists():
@@ -424,9 +474,6 @@ def main(
         console.print(f"  Extracted text from [green]{Path(pdf_input).name}[/green]")
 
         # --- Step 2b: Automatic secondary/nested citation tracing ---
-        # The secondary-citation-extractor skill routes itself: it only runs
-        # when the PDF text contains traceable secondary markers (as cited in,
-        # bracket/author-date keys + bibliography language).
         try:
             from meddraft_ai.extraction.secondary_citation import (
                 SecondaryCitationExtractor,
@@ -472,17 +519,10 @@ def main(
     # --- Step 4: Core Manuscript Drafting ---
     console.print("\n[bold blue]Phase 4: Sequential IMRAD Manuscript Drafting[/bold blue]")
     writer_agent = (
-        SystematicReviewDiscussionSpecialist() if sr_mode else CoreWriterSpecialist()
+        SystematicReviewDiscussionSpecialist(study_router=study_router)
+        if sr_mode
+        else CoreWriterSpecialist(study_router=study_router)
     )
-    
-    section_list = [
-        "Title and Abstract", "Introduction", "Literature Review",
-        "Methodology", "Results", "Discussion", "Conclusion & Future Work"
-    ] if sections == "all" else [s.strip() for s in sections.split(",")]
-    if sections == "all" and manuscript_type in ("thesis", "systematic-review", "meta-analysis") and project_context:
-        # These document types are source-grounded: never regenerate protocol
-        # or Results text from memory when the authoritative files are present.
-        section_list = ["Discussion", "References"]
 
     manuscript_draft_parts = [f"# {topic.title()}\n"]
     discussion_text = ""
@@ -490,16 +530,29 @@ def main(
     for sec in section_list:
         console.print(f"  Drafting section: [yellow]{sec}[/yellow]...")
         if sec.lower() == "results" and stats_narrative:
-            manuscript_draft_parts.append(f"## {sec}\n\n{stats_narrative}\n")
+            sec_text = stats_narrative
+            manuscript_draft_parts.append(f"## {sec}\n\n{sec_text}\n")
         else:
+            sec_evidence = (
+                f"Synthesize the following verified literature evidence:\n{evidence_summary}\n"
+                if study_router.is_web_search_allowed(sec)
+                else "Section-Level Search Lock active: draft strictly from local project/data evidence without external search results.\n"
+            )
+            thesis_ctx = (
+                f"\n{thesis_state_mgr.to_prompt_context()}\n"
+                if thesis_state_mgr is not None
+                else ""
+            )
             prompt = (
-                f"Draft the '{sec}' section for a medical {manuscript_type} on the topic: '{topic}'.\n"
+                f"Draft the '{sec}' section for a medical {study_router.spec.study_type} "
+                f"({study_router.spec.reporting_guideline}) on the topic: '{topic}'.\n"
                 f"Use citation style: {citation_style}.\n"
                 "Use the project files below as the authoritative source for study design, results, notes, and supplied references. "
                 "Do not invent data, references, or missing protocol details. For Discussion, answer the research question first, "
                 "compare agreeing and conflicting studies, address heterogeneity and limitations, and use the exact required ending "
                 "headers: ## Summary, ## Summary of results, ## Conclusions, ## Limitations, ## Recommendations, ## References.\n"
-                f"Synthesize the following verified literature evidence:\n{evidence_summary}\n"
+                f"{sec_evidence}"
+                f"{thesis_ctx}"
                 f"PROJECT MATERIALS:\n{project_context}"
             )
             if sr_mode:
@@ -515,6 +568,11 @@ def main(
             else:
                 sec_text = writer_agent.execute(prompt)
             manuscript_draft_parts.append(f"## {sec}\n\n{sec_text}\n")
+
+        if thesis_state_mgr is not None and chapter:
+            consistency_warnings = thesis_state_mgr.check_consistency(sec, sec_text)
+            for warn in consistency_warnings:
+                console.print(f"  [yellow]Thesis consistency warning: {warn}[/yellow]")
 
     full_draft = "\n".join(manuscript_draft_parts)
 
@@ -554,7 +612,7 @@ def main(
 
     # --- Step 5: Proofreading & Scientific Prose Audit ---
     console.print("\n[bold blue]Phase 5: Scientific Prose Audit (5-Pass SciWrite)[/bold blue]")
-    proofreader = ProofReaderSpecialist()
+    proofreader = ProofReaderSpecialist(study_router=study_router)
     proof_prompt = (
         "Audit and polish this manuscript draft for active voice, clarity, and "
         f"keyword consistency:\n\n{full_draft}"
@@ -585,8 +643,10 @@ def main(
 
     # --- Step 7: On-demand Humanization Pass ---
     if humanize:
-        console.print("\n[bold blue]Phase 7: On-Demand Humanization Pass (Dr. Noora Persona)[/bold blue]")
-        humanizer = HumanizerSpecialist()
+        console.print(
+            f"\n[bold blue]Phase 7: On-Demand Humanization Pass ({study_router.spec.humanizer_profile})[/bold blue]"
+        )
+        humanizer = HumanizerSpecialist(study_router=study_router)
         full_draft = humanizer.humanize(full_draft)
 
         # Humanization can alter citation formatting, so verify the final text.
@@ -603,12 +663,22 @@ def main(
     # --- Step 8: Document Export ---
     console.print("\n[bold blue]Phase 8: Exporting Output Documents[/bold blue]")
     safe_title = "_".join(re.sub(r'[^a-zA-Z0-9\s_]', '', topic).split())[:50]
-    md_file = out_path / f"{safe_title}_manuscript.md"
-    docx_file = out_path / f"{safe_title}_manuscript.docx"
+    suffix = f"_{re.sub(r'[^a-zA-Z0-9_]', '_', chapter).strip('_')}" if chapter else ""
+    md_file = out_path / f"{safe_title}{suffix}_manuscript.md"
+    docx_file = out_path / f"{safe_title}{suffix}_manuscript.docx"
 
     # The Markdown is the canonical artifact: DOCX export reads it, so it is
     # always written regardless of the requested output format.
     md_file.write_text(full_draft, encoding="utf-8")
+
+    if thesis_state_mgr is not None and chapter:
+        thesis_state_mgr.checkpoint_chapter(
+            chapter,
+            full_draft,
+            file_path=md_file,
+            status="drafted",
+        )
+        console.print(f"  [green]Thesis chapter checkpointed to: {thesis_state_mgr.state_path}[/green]")
 
     if output_format in ("md", "both"):
         console.print(f"  [green]Markdown manuscript saved: {md_file}[/green]")

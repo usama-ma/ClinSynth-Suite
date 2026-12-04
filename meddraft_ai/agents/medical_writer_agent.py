@@ -10,7 +10,7 @@ class MedicalWriterAgent:
     into publication-grade narrative sections and markdown tables strictly adhering to APA 7th edition rules.
     """
     def __init__(self):
-        self.llm = LLMClient()
+        self.llm = LLMClient(default_stage="writing")
 
     def get_system_prompt(self, selected_test: str = "") -> str:
         test_instruction = f"\nPRIMARY TEST USED: {selected_test}\n" if selected_test else ""

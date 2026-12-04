@@ -1,59 +1,49 @@
-# MedDraft_AI 🩺🤖
+# ClinSynth-Suite 🩺🧬
 
-**Production-Ready Standalone AI Medical Research Writing Platform**
+**Modular, Local-First Medical Research & Evidence-Synthesis Suite**
 
-`MedDraft_AI` is an autonomous local-first pipeline designed exclusively for academic medical research writing — manuscripts, theses, dissertations, systematic reviews, narrative reviews, scoping reviews, meta-analyses, protocols, and clinical reports.
+`ClinSynth-Suite` is a modular derivative of [`noora-noureldin2000/MedDraft_AI-`](https://github.com/noora-noureldin2000/MedDraft_AI-) (upstream MIT License preserved in [`LICENSE`](LICENSE)).
 
-Derived from the `Mega_Medical_writer_Noora` architecture, `MedDraft_AI` automates deep literature retrieval, source-anchored PDF extraction, IMRAD drafting, live DOI reference validation, APA/AMA style formatting, and on-demand AI-text humanization. It also ships an agent-ready **Google Images search tool** that chains SerpApi and Brave with a Playwright fallback, so visual references (figures, anatomy, histology, devices) are available without burning a single provider's quota.
+It turns the upstream pipeline into a strict, local-first research and evidence-synthesis suite covering **6 study formats**:
+**Systematic Reviews (`systematic`), Umbrella Reviews (`umbrella`), Scoping Reviews (`scoping`), Narrative Reviews (`narrative`), Cross-Sectional Studies (`cross-sectional`), and Master's/PhD Theses (`thesis`).**
+
+All math and scoring (deduplication, PRISMA/PRIOR counts, Cohen's Kappa, extraction grounding) are owned by deterministic Python, while LLMs handle text comprehension, quote-anchored JSON extraction/screening, and prose drafting/auditing.
 
 ---
 
 ## 🌟 Core Features
 
-1. **Multi-Database Academic Search**:
-   - **Primary APIs**: PubMed (NCBI), ScienceDirect (Elsevier), Google Scholar (stealth browser engine).
-   - **Secondary APIs**: CrossRef, Semantic Scholar, Europe PMC, ClinicalTrials.gov, DOAJ, FindPapers.
-2. **Zero-Hallucination Evidence Extraction**:
-   - Page-level citation anchoring via Docling and `pdfplumber`.
-   - Annotation of citation anchor markers directly into PDF documents.
-3. **IMRAD Section Drafting**:
-   - Title, Abstract, Introduction, Literature Review, Methodology, Results, Discussion, Conclusion, Limitations, References.
-4. **APA 7th Edition Results Narrative Writer**:
-   - Takes raw pre-computed statistics JSON and writes publication-ready APA 7th narrative paragraphs and tables.
-5. **Live Reference Verification**:
-   - Real-time API validation against CrossRef and PubMed to verify DOIs, PMIDs, authors, titles, and publication dates.
-   - Every run writes `reference_verification_report.json` and lists any DOI that no API confirmed, so hallucinated or unreachable references are visible before submission instead of being counted and discarded.
-
-6. **On-Demand Humanization Pass**:
-   - Optional `--humanize` flag applies Dr. Noora Noureldin's writing style markers and anti-AI cliché rules as a final post-processing pass.
-7. **Dual & Simple LLM Provider Support**:
-   - **Simple Path**: Connect your Claude API key, OpenAI, Gemini, or DeepSeek via `.env`.
-   - **Dual Path**: Route text tasks to DeepSeek V4 Flash and visual chart inspection to local Qwen 2.5 VL (via Ollama).
-8. **Dual Output Formatting**:
-   - Generates both clean Markdown (`.md`) and styled Microsoft Word (`.docx`) files with Times New Roman 12pt, double spacing, and APA table borders via Pandoc and `python-docx`.
-9. **Project-Grounded Drafting**:
-   - `--project-dir` loads protocol, results, and discussion notes (Markdown) from a local project folder and treats them as the authoritative source — no invented data, references, or protocol details. With `--type thesis`, this focuses generation on the Discussion and References chapters (inverted-funnel structure with required ending headers).
-10. **Post-Humanization Re-Verification**:
-   - After the optional humanization pass, the full draft's references are re-validated live, since humanization can alter citation formatting.
-11. **Google Images Search with Free-Tier Fallback**:
-   - `refs image-search` chains **SerpApi → Brave → Playwright**, skips exhausted free tiers through a local quota ledger, and returns compact `{title, image_url, thumbnail_url, context_url}` results for LLM context windows.
-   - Google Custom Search JSON API remains supported as a **legacy** provider for grandfathered projects, but Google closed it to new customers and existing access ends 2027-01-01.
-   - Includes keyword relevance scoring (`--require-term`, `--exclude-term`, `--prefer-host`), `![Title](image_url)` rendering, an OpenAI-style tool schema plus dispatcher for agent binding, and optional browser screenshot capture for vision models.
-   - See [Google Images Search with Free-Tier Fallback](#google-images-search-with-free-tier-fallback).
+1. **Two-Tier Gemini Tier 1 Routing (`model_router.py`)**:
+   - `EXTRACTION_MODEL` (`gemini-3.8-flash`, optional `gemini-4-hydrogen`) handles screening, PDF extraction, appraisal signaling questions, and retry loops.
+   - `WRITING_MODEL` (`gemini-4-neon`) handles IMRaD drafting, Discussion, rebuttals, and final audits (`SIMPLE_MODEL` retained as fallback).
+2. **Study-Type & Skill Firewall (`study_router.py`) + Section-Level Search Lock**:
+   - Loads `study_spec.json` from `--project-dir` with **positive + negative skill routing** (blocks hardcoded Cairo Dentistry `Thesis_guide.md` / `thesis-master-guide` unless explicitly enabled; blocks `systematic-review-discussion`/GRADE in `scoping`, `cross-sectional`, and `narrative` studies; defaults `--humanize` to neutral `humanizer_general.md`).
+   - Hard-locks Phase 1 web search **OFF** for `methods` and `results` in structured designs (`systematic`, `umbrella`, `scoping`, `cross-sectional`, `thesis`), allowing live literature search only for `introduction`, `discussion`, and `narrative`.
+3. **Multi-Chapter Thesis State Checkpointing (`thesis_state.py`)**:
+   - `--chapter` persists locked objectives, operational definitions, sample counts, abbreviations, and table/figure registries in `thesis_state.json`.
+4. **Stage 0 Mini-Covidence Screening Suite (`meddraft_ai/screening/` + `meddraft_ai/integrations/`)**:
+   - Local SQLite (`screening.db`) lifecycle tracking, normalized importers (PubMed `.nbib`/`.csv`, Scopus `.ris`/`.csv`, ScienceDirect `.ris`, Google Scholar `.ris`/`.csv`, ClinicalTrials.gov `.csv`/NCT JSON tagged as `register` vs `database`), and file bridges for Covidence, Rayyan, DistillerSR, and Zotero (`.bib` + PDFs).
+   - Fast 4-pass ASySD/Covidence/Rayyan deduplication (`rapidfuzz` + multi-round blocking + Union-Find clustering + Smart Master-Record Picker + Pass 4 gray-zone manual review + ClinicalTrials.gov NCT cross-linking).
+   - `asreview` CPU TF-IDF active learning, CADIMA 50–100 pilot Cohen's Kappa, blind Reviewer 2 CSV export/import, conflicts-only adjudication, high-recall `EXTRACTION_MODEL` JSON batch screening, and a local **Streamlit** UI (`ui_app.py`).
+5. **Two-Way CSV Audit Firewall (`sync-overrides` + `prisma_exporter.py`)**:
+   - Exports human-auditable CSVs under `projects/<study>/audit_exports/` (`00_pilot_kappa_report.csv` through `06_prisma2020_ready.csv`) with `human_override` / `human_verified` columns and deterministic PRISMA 2020 / PRISMA-ScR / PRIOR balance verification.
+   - `python -m meddraft_ai sync-overrides` ingests human edits back into `screening.db` before downstream drafting unlocks.
+6. **Multi-Database Academic Search, Zero-Hallucination PDF Extraction, APA 7th Results, Live Reference Validation, Google Images Search, & Dual Export**:
+   - Preserves all upstream `MedDraft_AI` capabilities: PubMed, ScienceDirect, Scholar, CrossRef, Semantic Scholar, Europe PMC, ClinicalTrials.gov, Docling/pdfplumber grounded extraction, CrossRef/PubMed live validation, and Markdown/DOCX export.
 
 ---
 
 ## 🚀 Quick Start
 
 ### 1. Prerequisites
-- Python 3.10+
+- **Python 3.11 recommended** (maintains compatibility while avoiding Windows Python 3.12 `pypdfium2` native crashes)
 - Node.js 18+ (for Playwright stealth browser engine)
 - Optional: Pandoc (for advanced DOCX conversion)
 
 ### 2. Installation
 ```bash
 # Clone or navigate to the repository
-cd D:\GitHub\MedDraft_AI
+cd ClinSynth-Suite
 
 # Install Python dependencies
 pip install -r requirements.txt
@@ -71,8 +61,11 @@ cp .env.example .env
 Edit `.env`:
 ```env
 LLM_PROVIDER=simple
-SIMPLE_API_KEY=sk-your-openai-or-claude-api-key
-SIMPLE_MODEL=gpt-4o
+SIMPLE_API_KEY=your_gemini_or_openai_api_key
+SIMPLE_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+EXTRACTION_MODEL=gemini-3.8-flash
+WRITING_MODEL=gemini-4-neon
+SIMPLE_MODEL=gemini-4-neon
 
 # Academic APIs (Optional but recommended)
 NCBI_API_KEY=your_ncbi_key
@@ -211,6 +204,32 @@ python -m meddraft_ai sr fidelity --draft "./projects/triple-therapy/Discussion_
 
 # Render the plug-and-play system command from a JSON study spec
 python -m meddraft_ai sr brief --spec "./projects/triple-therapy/study_spec.json" --out "./projects/triple-therapy/discussion_brief.md"
+```
+
+### Stage 0 Mini-Covidence Screening & Audit Firewall (`screen` + `sync-overrides`)
+
+```bash
+# Import database & ClinicalTrials.gov register exports into screening.db
+python -m meddraft_ai screen import --db "./projects/my_sr/screening.db" ./exports/pubmed.nbib ./exports/scopus.ris ./exports/ctg.csv
+
+# Run fast 4-pass ASySD/Covidence/Rayyan deduplication + NCT cross-linking
+python -m meddraft_ai screen dedup --db "./projects/my_sr/screening.db"
+
+# Select a CADIMA pilot sample, prioritize via ASReview TF-IDF, and export/import blind Reviewer 2 CSV
+python -m meddraft_ai screen pilot --db "./projects/my_sr/screening.db" --n 50 --kappa
+python -m meddraft_ai screen prioritize --db "./projects/my_sr/screening.db"
+python -m meddraft_ai screen export-r2 --db "./projects/my_sr/screening.db" --out "./projects/my_sr/audit_exports/reviewer_2_blind.csv"
+python -m meddraft_ai screen import-r2 --db "./projects/my_sr/screening.db" --csv "./projects/my_sr/audit_exports/reviewer_2_blind.csv"
+
+# Export full 8-file audit CSV pack (PRISMA 2020 / PRISMA-ScR / PRIOR) & sync human overrides
+python -m meddraft_ai screen export-audit --db "./projects/my_sr/screening.db" --audit-dir "./projects/my_sr/audit_exports" --framework prisma2020
+python -m meddraft_ai sync-overrides --db "./projects/my_sr/screening.db" --audit-dir "./projects/my_sr/audit_exports"
+
+# Launch local Streamlit screening UI (I/E/M keyboard shortcuts + conflicts tab)
+python -m meddraft_ai screen ui --db "./projects/my_sr/screening.db"
+
+# Multi-chapter thesis checkpointing (thesis_state.json)
+python main.py --topic "Periodontal biomarkers" --type thesis --project-dir "./projects/my_thesis" --chapter "Material and Methods"
 ```
 
 Low-level DOM navigation (mapped `data-agent-id`) is available through the compiled browser engine directly:

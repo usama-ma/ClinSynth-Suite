@@ -199,7 +199,9 @@ class SkillRegistry:
             logger.warning("Prompts directory not found: %s", self.prompts_dir)
             return self
 
-        for root, _, files in os.walk(self.prompts_dir):
+        for root, dirs, files in os.walk(self.prompts_dir):
+            dirs.sort(key=str.lower)
+            files.sort(key=str.lower)
             for file in files:
                 if not (file.endswith(".md") or file.endswith(".txt")):
                     continue
@@ -280,7 +282,23 @@ class SkillRegistry:
             f"Available: {[s['name'] for s in self.skills]}"
         )
 
-    def match_skill_for_task(self, task_text: str) -> str | None:
+    @staticmethod
+    def _is_blocked(skill_name: str, blocked_skills: set[str] | None) -> bool:
+        if not blocked_skills:
+            return False
+        norm = skill_name.strip().lower().removesuffix(".md").removesuffix(".txt")
+        blocked_norm = {
+            b.strip().lower().removesuffix(".md").removesuffix(".txt")
+            for b in blocked_skills
+            if b
+        }
+        return norm in blocked_norm
+
+    def match_skill_for_task(
+        self,
+        task_text: str,
+        blocked_skills: set[str] | None = None,
+    ) -> str | None:
         """Automatically route a task description to the most relevant skill.
 
         Dedicated code-layer scorers run first (systematic-review Discussion,
@@ -296,7 +314,7 @@ class SkillRegistry:
         # Dedicated scorers — lazy imports, no cycles.
         try:
             from meddraft_ai.core.sr_discussion import should_trigger as _sr_trigger
-            if _sr_trigger(task_text):
+            if not self._is_blocked("systematic-review-discussion", blocked_skills) and _sr_trigger(task_text):
                 return "systematic-review-discussion"
         except ImportError:
             pass
@@ -304,13 +322,16 @@ class SkillRegistry:
             from meddraft_ai.extraction.secondary_citation import (
                 SecondaryCitationExtractor,
             )
-            if SecondaryCitationExtractor.should_trigger(task_text):
+            if (
+                not self._is_blocked(SecondaryCitationExtractor.skill_name, blocked_skills)
+                and SecondaryCitationExtractor.should_trigger(task_text)
+            ):
                 return SecondaryCitationExtractor.skill_name
         except ImportError:
             pass
         try:
             from meddraft_ai.search.clinicaltrials import should_include_trials
-            if should_include_trials(task_text):
+            if not self._is_blocked("medical-clinicaltrials", blocked_skills) and should_include_trials(task_text):
                 return "medical-clinicaltrials"
         except ImportError:
             pass
@@ -321,7 +342,10 @@ class SkillRegistry:
                 ARABIC_MIXED_RTL_SKILL,
                 matches_mixed_arabic_document_task,
             )
-            if matches_mixed_arabic_document_task(task_text):
+            if (
+                not self._is_blocked(ARABIC_MIXED_RTL_SKILL, blocked_skills)
+                and matches_mixed_arabic_document_task(task_text)
+            ):
                 return ARABIC_MIXED_RTL_SKILL
         except ImportError:
             pass
@@ -332,8 +356,9 @@ class SkillRegistry:
         try:
             from meddraft_ai.core.nature_integration import get_nature_chain
             _chain, _specialist, _skills = get_nature_chain(task_text)
-            if _skills:
-                return _skills[0]
+            for candidate in _skills:
+                if not self._is_blocked(candidate, blocked_skills):
+                    return candidate
         except ImportError:
             pass
 
@@ -343,6 +368,8 @@ class SkillRegistry:
         for skill_name, keywords in AUTO_ROUTE_KEYWORDS.items():
             if skill_name in ("secondary-citation-extractor", "medical-clinicaltrials"):
                 continue  # already handled above
+            if self._is_blocked(skill_name, blocked_skills):
+                continue
             score = sum(1 for kw in keywords if kw in lowered)
             if score > best_score:
                 best_score = score
@@ -355,6 +382,10 @@ class SkillRegistry:
             scored: list[tuple[int, str]] = []
             task_words = set(re.findall(r"\b[a-z]{3,15}\b", lowered))
             for skill in self.skills:
+                if self._is_blocked(skill["name"], blocked_skills) or self._is_blocked(
+                    skill.get("rel_path", "").split("/")[0], blocked_skills
+                ):
+                    continue
                 overlap = len(task_words & set(skill.get("keywords", [])))
                 if overlap:
                     scored.append((overlap, skill["name"]))
@@ -364,12 +395,18 @@ class SkillRegistry:
                     return scored[0][1]
         return None
 
-    def get_skill_with_auto_routing(self, name_or_task: str) -> str:
+    def get_skill_with_auto_routing(
+        self,
+        name_or_task: str,
+        blocked_skills: set[str] | None = None,
+    ) -> str:
         """Get a skill by exact name, falling back to automatic routing."""
+        if self._is_blocked(name_or_task, blocked_skills):
+            raise ValueError(f"Skill '{name_or_task}' is blocked by study routing policy.")
         try:
             return self.get_skill(name_or_task)
         except ValueError:
-            routed = self.match_skill_for_task(name_or_task)
+            routed = self.match_skill_for_task(name_or_task, blocked_skills=blocked_skills)
             if routed:
                 return self.get_skill(routed)
             raise
