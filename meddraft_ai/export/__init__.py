@@ -1,3 +1,9 @@
+from .appraisal_exporters import (
+    export_appraisal_docx,
+    export_appraisal_workbook,
+    export_rob2_workbook,
+    export_robins_i_workbook,
+)
 from .create_docx import create_docx_from_markdown, MarkdownDocxConverter
 from .pandoc_converter import convert_markdown_to_docx
 from .packaging_parity import (
@@ -22,6 +28,10 @@ from .pandoc_bib_exporter import (
 )
 
 __all__ = [
+    "export_appraisal_docx",
+    "export_appraisal_workbook",
+    "export_rob2_workbook",
+    "export_robins_i_workbook",
     "create_docx_from_markdown",
     "MarkdownDocxConverter",
     "convert_markdown_to_docx",

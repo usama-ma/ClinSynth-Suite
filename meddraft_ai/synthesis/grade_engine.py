@@ -89,6 +89,7 @@ class GRADEOutcomeProfile(BaseModel):
     certainty: CertaintyLabel
     inspect_sr_quarantined_studies: list[str] = Field(default_factory=list)
     inspect_sr_concern_studies: list[str] = Field(default_factory=list)
+    robins_i_critical_excluded_studies: list[str] = Field(default_factory=list)
     sof_footnote: str = ""
     human_verified: bool = False
     human_override: str = ""
@@ -133,10 +134,43 @@ def load_locked_rob_ratings(
             if target_out and item_out and item_out not in {target_out, "primary outcome", "all"}:
                 continue
             override = str(item.get("human_override") or "").strip()
-            rating = override if override else str(item.get("overall_rating") or "")
+            rating = override if override else str(item.get("assessor_overall") or item.get("overall_rating") or "")
             if rating:
                 ratings.append(rating)
     return ratings
+
+
+def load_robins_i_critical_studies(
+    meta_dir: Optional[Path | str],
+    outcome: str,
+    study_ids: Sequence[str] = (),
+) -> list[str]:
+    """Return study IDs rated ``Critical`` in ``robins_i_results.json`` for synthesis exclusion/sensitivity."""
+    if meta_dir is None:
+        return []
+    fpath = Path(meta_dir) / "robins_i_results.json"
+    if not fpath.is_file():
+        return []
+
+    target_out = (outcome or "").strip().lower()
+    target_studies = {s.strip() for s in study_ids if s.strip()}
+    data = json.loads(fpath.read_text(encoding="utf-8-sig"))
+    critical_ids: list[str] = []
+    for item in data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("study_id") or "").strip()
+        item_out = str(item.get("outcome") or "").strip().lower()
+        if target_studies and sid not in target_studies:
+            continue
+        if target_out and item_out and item_out not in {target_out, "primary outcome", "all"}:
+            continue
+        override = str(item.get("human_override") or "").strip()
+        rating = (override or str(item.get("assessor_overall") or item.get("overall_rating") or "")).strip().lower()
+        if rating == "critical" or bool(item.get("early_critical_stop")):
+            if sid and sid not in critical_ids:
+                critical_ids.append(sid)
+    return critical_ids
 
 
 def load_inspect_sr_statuses(
@@ -179,14 +213,32 @@ def score_grade_risk_of_bias(
     inspect_statuses: Sequence[str],
     *,
     sensitivity_excludes_change_conclusion: Optional[bool] = None,
+    critical_excluded_studies: Sequence[str] = (),
 ) -> GRADEDomainJudgment:
     """Aggregate RoB + INSPECT-SR sensitivity impact into GRADE Risk of Bias (0 / -1 / -2)."""
     high_terms = {"high", "critical", "serious", "high risk of bias (low quality)", "poor"}
     mod_terms = {"some concerns", "moderate", "moderate risk of bias (moderate quality)", "fair"}
+    low_terms = {
+        "low",
+        "low risk of bias",
+        "low risk of bias (except for concerns about uncontrolled confounding)",
+        "low risk of bias except for concerns about uncontrolled confounding",
+    }
 
     total = len(rob_ratings)
-    high_cnt = sum(1 for r in rob_ratings if r.strip().lower() in high_terms)
-    mod_cnt = sum(1 for r in rob_ratings if r.strip().lower() in mod_terms)
+    high_cnt = 0
+    mod_cnt = 0
+    crit_cnt = 0
+    for r in rob_ratings:
+        rl = r.strip().lower()
+        if rl in low_terms or rl.startswith("low risk of bias"):
+            continue
+        if rl in high_terms:
+            high_cnt += 1
+            if rl == "critical":
+                crit_cnt += 1
+        elif rl in mod_terms:
+            mod_cnt += 1
 
     q_cnt = sum(1 for s in inspect_statuses if s.strip().upper() == "QUARANTINE")
     c_cnt = sum(1 for s in inspect_statuses if s.strip().upper() == "CONCERN")
@@ -203,6 +255,13 @@ def score_grade_risk_of_bias(
         elif high_cnt >= 1 or concern_prop >= 0.5:
             adj = -1
             reasons.append(f"{high_cnt} High and {mod_cnt} Moderate/Some-concerns studies among {total}.")
+
+    if critical_excluded_studies or crit_cnt > 0:
+        crit_ids_str = ", ".join(critical_excluded_studies)
+        suffix = f" ({crit_ids_str})" if crit_ids_str else ""
+        reasons.append(
+            f"ROBINS-I V2 rated Critical risk of bias{suffix}; flagged for exclusion from primary synthesis / sensitivity analyses."
+        )
 
     if sensitivity_excludes_change_conclusion:
         adj = min(adj - 1, -2) if adj == -1 else (adj - 1 if adj == 0 else adj)
@@ -407,8 +466,14 @@ def compute_grade_profile(
 
     if outcome_input.rob_ratings_override:
         rob_ratings = list(outcome_input.rob_ratings_override)
+        robins_i_critical = [
+            f"study_{i}" for i, r in enumerate(rob_ratings) if r.strip().lower() == "critical"
+        ]
     else:
         rob_ratings = load_locked_rob_ratings(
+            meta_dir, outcome_input.outcome, outcome_input.study_ids
+        )
+        robins_i_critical = load_robins_i_critical_studies(
             meta_dir, outcome_input.outcome, outcome_input.study_ids
         )
 
@@ -430,6 +495,7 @@ def compute_grade_profile(
             rob_ratings,
             insp_statuses,
             sensitivity_excludes_change_conclusion=outcome_input.sensitivity_excludes_change_conclusion,
+            critical_excluded_studies=robins_i_critical,
         ),
         "inconsistency": score_grade_inconsistency(
             outcome_input.i2_percent,
@@ -479,6 +545,7 @@ def compute_grade_profile(
         certainty=certainty,
         inspect_sr_quarantined_studies=quarantined,
         inspect_sr_concern_studies=concerned,
+        robins_i_critical_excluded_studies=robins_i_critical,
     )
 
 

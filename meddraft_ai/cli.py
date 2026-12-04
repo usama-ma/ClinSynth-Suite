@@ -21,7 +21,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -248,12 +248,14 @@ def build_parser() -> argparse.ArgumentParser:
     scr_ui.add_argument("--port", type=int, default=8501, help="Streamlit server port.")
 
     # Top-level `sync-overrides` shortcut required by the two-way CSV audit firewall
-    top_sync = sub.add_parser("sync-overrides", help="Ingest human CSV overrides back into screening.db and/or meta/*.json before downstream drafting.")
+    top_sync = sub.add_parser("sync-overrides", help="Ingest human CSV/XLSX overrides back into screening.db and/or meta/*.json before downstream drafting.")
     top_sync.add_argument("--db", default=None, help="Path to screening.db (optional for Stage 1-3 meta sync).")
     top_sync.add_argument("--project-dir", default=None, help="Project directory containing audit_exports/, meta/, and optional screening.db.")
     top_sync.add_argument("--meta-dir", default=None, help="Directory for locked Stage 1-3 meta/*.json files.")
     top_sync.add_argument("--audit-dir", default=None, help="Path to audit_exports directory.")
     top_sync.add_argument("--csv", default=None, help="Single audit CSV file to sync.")
+    top_sync.add_argument("--xlsx", default=None, help="Edited RoB 2 / ROBINS-I .xlsx workbook to two-way sync back into meta/*.json.")
+    top_sync.add_argument("--tool", default="rob2", choices=["rob2", "robins-i", "robins_i"], help="Appraisal tool for --xlsx sync (default rob2).")
     top_sync.add_argument("--strict-verified", action="store_true", help="Require human_verified=1 and exit 1 if downstream is blocked.")
 
     # Stage 1: Template-driven extraction over SHA-256 cached Docling IMRaD chunks
@@ -353,11 +355,33 @@ def build_parser() -> argparse.ArgumentParser:
     drift_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
     drift_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
 
+    # Phase 5B: RoB 2 / ROBINS-I V2 Workbook, Word Appendix, XLSM Importer & Dual-Reviewer Comparison
+    exp_app = sub.add_parser("export-appraisal", help="Export RoB 2 / ROBINS-I V2 .xlsx workbook, .docx appendix, and traffic-light + weighted summary figures.")
+    exp_app.add_argument("--project-dir", required=True, help="Project directory containing meta/rob2_results.json or meta/robins_i_results.json.")
+    exp_app.add_argument("--tool", required=True, choices=["rob2", "robins-i", "robins_i"], help="Appraisal tool outputs to export.")
+    exp_app.add_argument("--out-dir", default=None, help="Optional output directory for .xlsx and .docx (defaults to <project_dir>/outputs).")
+    exp_app.add_argument("--conflicts-json", default=None, help="Optional comparison report JSON to embed as a Conflicts sheet.")
+
+    imp_xlsm = sub.add_parser("import-rob2-xlsm", help="Import filled Cochrane ROB2_IRPG_beta_v9.xlsm Results sheet into meta/rob2_results.json.")
+    imp_xlsm.add_argument("--xlsm", required=True, help="Path to filled .xlsm (or 85-column .xlsx) RoB 2 workbook.")
+    imp_xlsm.add_argument("--project-dir", required=True, help="Project directory for meta/rob2_results.json and audit_exports/rob2_review.csv.")
+    imp_xlsm.add_argument("--sheet", default="Results", help="Source worksheet name (default Results).")
+
+    cmp_app = sub.add_parser("compare-appraisal", help="Compare two independent reviewer RoB 2 or ROBINS-I V2 result files and flag conflicts.")
+    cmp_app.add_argument("--r1", required=True, help="Reviewer 1 results (.json or RoB 2 .xlsm/.xlsx).")
+    cmp_app.add_argument("--r2", required=True, help="Reviewer 2 results (.json or RoB 2 .xlsm/.xlsx).")
+    cmp_app.add_argument("--tool", required=True, choices=["rob2", "robins-i", "robins_i"], help="Appraisal tool schema.")
+    cmp_app.add_argument("--out-dir", required=True, help="Output directory for <tool>_conflicts.csv/.json and highlighted .xlsx.")
+
     return parser
 
 
 def _run_sync_overrides(args: argparse.Namespace) -> int:
-    from meddraft_ai.screening.audit_sync import sync_audit_directory, sync_csv_file
+    from meddraft_ai.screening.audit_sync import (
+        sync_appraisal_xlsx,
+        sync_audit_directory,
+        sync_csv_file,
+    )
     from meddraft_ai.screening.db import ScreeningDB
 
     try:
@@ -377,8 +401,17 @@ def _run_sync_overrides(args: argparse.Namespace) -> int:
         elif audit_dir is None and db_path is not None:
             audit_dir = Path(db_path).parent / "audit_exports"
 
+        xlsx_arg = getattr(args, "xlsx", None)
         csv_arg = getattr(args, "csv", None)
-        if csv_arg:
+        if xlsx_arg:
+            resolved_meta = Path(meta_dir) if meta_dir is not None else (Path(xlsx_arg).parent.parent / "meta")
+            report = sync_appraisal_xlsx(
+                xlsx_arg,
+                meta_dir=resolved_meta,
+                tool=getattr(args, "tool", "rob2"),
+                require_human_verified=args.strict_verified,
+            )
+        elif csv_arg:
             report = sync_csv_file(
                 db,
                 csv_arg,
@@ -393,7 +426,7 @@ def _run_sync_overrides(args: argparse.Namespace) -> int:
                 require_human_verified=args.strict_verified,
             )
         else:
-            raise ValueError("Provide --project-dir, --db, --audit-dir, or --csv.")
+            raise ValueError("Provide --project-dir, --db, --audit-dir, --csv, or --xlsx.")
 
         print(json.dumps({"success": True, **report.to_dict()}, indent=2))
         if args.strict_verified and not report.downstream_ready:
@@ -1118,6 +1151,169 @@ def _run_check_drift(args: argparse.Namespace) -> int:
         return 1
 
 
+def _run_export_appraisal(args: argparse.Namespace) -> int:
+    from meddraft_ai.appraisal.common import AppraisalComparisonReport
+    from meddraft_ai.appraisal.plots import export_appraisal_figures
+    from meddraft_ai.appraisal.rob2 import RoB2Result
+    from meddraft_ai.appraisal.robins_i import RobinsIResult
+    from meddraft_ai.export.appraisal_exporters import (
+        export_appraisal_docx,
+        export_appraisal_workbook,
+    )
+
+    try:
+        proj = Path(args.project_dir)
+        tool_norm = "rob2" if args.tool == "rob2" else "robins_i"
+        meta_path = proj / "meta" / ("rob2_results.json" if tool_norm == "rob2" else "robins_i_results.json")
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Appraisal meta JSON not found: {meta_path}")
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        raw_results = raw_meta.get("results") or []
+        results = [
+            RoB2Result.model_validate(r) if tool_norm == "rob2" else RobinsIResult.model_validate(r)
+            for r in raw_results
+        ]
+
+        out_dir = Path(args.out_dir) if args.out_dir else (proj / "outputs")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        figures_dir = proj / "outputs" / "figures"
+
+        conflicts_rep = None
+        if args.conflicts_json:
+            c_raw = json.loads(Path(args.conflicts_json).read_text(encoding="utf-8-sig"))
+            conflicts_rep = AppraisalComparisonReport.model_validate(c_raw)
+
+        xlsx_path = export_appraisal_workbook(
+            results,
+            tool=tool_norm,  # type: ignore[arg-type]
+            out_path=out_dir / f"{tool_norm}_workbook.xlsx",
+            conflicts_report=conflicts_rep,
+        )
+        docx_path = export_appraisal_docx(
+            results,
+            tool=tool_norm,  # type: ignore[arg-type]
+            out_path=out_dir / f"{tool_norm}_appendix.docx",
+        )
+        fig_paths = export_appraisal_figures(
+            results,
+            tool=tool_norm,  # type: ignore[arg-type]
+            figures_dir=figures_dir,
+        )
+
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "tool": tool_norm,
+                    "count": len(results),
+                    "xlsx_path": str(xlsx_path),
+                    "docx_path": str(docx_path),
+                    "figures": {k: str(v) for k, v in fig_paths.items()},
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_import_rob2_xlsm(args: argparse.Namespace) -> int:
+    from meddraft_ai.appraisal.rob2 import export_rob2_outputs, import_rob2_xlsm
+
+    try:
+        proj = Path(args.project_dir)
+        meta_path = proj / "meta" / "rob2_results.json"
+        csv_path = proj / "audit_exports" / "rob2_review.csv"
+        imported = import_rob2_xlsm(
+            args.xlsm,
+            sheet_name=args.sheet,
+            save_meta_path=meta_path,
+        )
+        saved_meta, saved_csv = export_rob2_outputs(
+            imported,
+            meta_path=meta_path,
+            csv_path=csv_path,
+        )
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "count": len(imported),
+                    "meta_path": str(saved_meta),
+                    "csv_path": str(saved_csv),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _load_comparable_inputs(path: Path, tool_norm: str) -> list[Any]:
+    from meddraft_ai.appraisal.rob2 import import_rob2_xlsm
+
+    if path.suffix.lower() in {".xlsm", ".xlsx"} and tool_norm == "rob2":
+        return import_rob2_xlsm(path)
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    if isinstance(raw, list):
+        return raw
+    return list(raw.get("results") or [])
+
+
+def _run_compare_appraisal(args: argparse.Namespace) -> int:
+    from meddraft_ai.appraisal.common import compare_appraisal_reviewers
+    from meddraft_ai.export.appraisal_exporters import export_appraisal_workbook
+
+    try:
+        tool_norm = "rob2" if args.tool == "rob2" else "robins_i"
+        r1 = _load_comparable_inputs(Path(args.r1), tool_norm)
+        r2 = _load_comparable_inputs(Path(args.r2), tool_norm)
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        csv_out = out_dir / f"{tool_norm}_conflicts.csv"
+        report = compare_appraisal_reviewers(
+            r1,
+            r2,
+            tool=tool_norm,
+            out_csv=csv_out,
+        )
+        json_out = out_dir / f"{tool_norm}_conflicts.json"
+        json_out.write_text(
+            json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        xlsx_out = export_appraisal_workbook(
+            r1,
+            tool=tool_norm,  # type: ignore[arg-type]
+            out_path=out_dir / f"{tool_norm}_conflicts_review.xlsx",
+            conflicts_report=report,
+        )
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "tool": tool_norm,
+                    "matched_records": report.matched_records,
+                    "conflict_count": report.conflict_count,
+                    "csv_path": str(csv_out),
+                    "json_path": str(json_out),
+                    "xlsx_path": str(xlsx_out),
+                    "only_in_r1": report.only_in_r1,
+                    "only_in_r2": report.only_in_r2,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
 def _configure_utf8_output() -> None:
     """Prevent UnicodeEncodeError on Windows consoles (image titles can contain emoji)."""
     for stream in (sys.stdout, sys.stderr):
@@ -1162,6 +1358,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_audit_integrity(args)
     if args.command == "check-drift":
         return _run_check_drift(args)
+    if args.command == "export-appraisal":
+        return _run_export_appraisal(args)
+    if args.command == "import-rob2-xlsm":
+        return _run_import_rob2_xlsm(args)
+    if args.command == "compare-appraisal":
+        return _run_compare_appraisal(args)
 
     if args.command != "refs":
         print(
@@ -1171,7 +1373,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "Unknown command. Use 'refs', 'sr', 'screen', 'sync-overrides', "
                         "'extract-template', 'appraise', 'cca', 'grade', 'init-project', "
                         "'lint-causal', 'verify-fidelity', 'export-bib', 'viva-check', "
-                        "'audit-integrity', or 'check-drift'."
+                        "'audit-integrity', 'check-drift', 'export-appraisal', "
+                        "'import-rob2-xlsm', or 'compare-appraisal'."
                     )
                 },
                 indent=2,

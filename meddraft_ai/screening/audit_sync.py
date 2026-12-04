@@ -489,6 +489,18 @@ def _sync_inspect_sr_review(
     return len(rows), updated, issues
 
 
+def _parse_signaling_summary(raw: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for chunk in (raw or "").split(";"):
+        part = chunk.strip()
+        if "=" not in part:
+            continue
+        qid, ans = part.split("=", 1)
+        if qid.strip() and ans.strip():
+            parsed[qid.strip()] = ans.strip().upper()
+    return parsed
+
+
 def _sync_rob_domain_review(
     csv_path: Path,
     meta_dir: Path,
@@ -497,8 +509,20 @@ def _sync_rob_domain_review(
     meta_filename: str,
     require_human_verified: bool,
 ) -> tuple[int, int, list[str]]:
-    from meddraft_ai.appraisal.rob2 import score_rob2_overall
-    from meddraft_ai.appraisal.robins_i import score_robins_overall
+    from meddraft_ai.appraisal.common import SignalingAnswer
+    from meddraft_ai.appraisal.rob2 import (
+        RoB2Result,
+        compute_rob2_from_signaling,
+        compute_rob2_weighted_summary,
+        score_rob2_overall,
+    )
+    from meddraft_ai.appraisal.robins_i import (
+        ROBINS_I_V2_DOMAINS,
+        RobinsIResult,
+        compute_robins_i_from_signaling,
+        compute_robins_i_weighted_summary,
+        score_robins_overall,
+    )
 
     rows = _read_csv_rows(csv_path)
     meta_path = meta_dir / meta_filename
@@ -506,67 +530,581 @@ def _sync_rob_domain_review(
     payload: dict[str, Any] = (
         json.loads(meta_path.read_text(encoding="utf-8-sig"))
         if meta_path.is_file()
-        else {"schema_version": "1.0", "tool": tool, "results": []}
+        else {"schema_version": "2.0", "tool": tool, "results": []}
     )
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_uid: dict[str, dict[str, Any]] = {}
     for item in payload.get("results") or []:
         if isinstance(item, dict) and item.get("study_id"):
-            by_key[(str(item["study_id"]), str(item.get("outcome") or "Primary Outcome"))] = item
+            k = (str(item["study_id"]), str(item.get("outcome") or "Primary Outcome"))
+            by_key[k] = item
+            uid = str(item.get("unique_id") or "").strip().lower()
+            if uid:
+                by_uid[uid] = item
 
     updated = 0
     unverified = 0
     touched: set[tuple[str, str]] = set()
+    sig_recompute: set[tuple[str, str]] = set()
+
     for row in rows:
         sid = (row.get("study_id") or "").strip()
         outcome = (row.get("outcome") or "Primary Outcome").strip()
+        uid_raw = (row.get("unique_id") or "").strip()
         dom = (row.get("domain_or_item") or "").strip()
-        if not sid:
+        if not sid and not uid_raw:
             continue
         key = (sid, outcome)
-        rec = by_key.setdefault(
-            key,
-            {"study_id": sid, "outcome": outcome, "domains": {}, "overall_rating": row.get("overall_rating") or ""},
-        )
-        override = (row.get("human_override") or "").strip()
+        rec = by_uid.get(uid_raw.lower()) if uid_raw else None
+        if rec is None:
+            rec = by_key.get(key)
+        if rec is None:
+            rec = {
+                "unique_id": uid_raw or f"{sid}__{outcome}",
+                "study_id": sid,
+                "outcome": outcome,
+                "domains": {},
+                "overall_rating": row.get("overall_rating") or "",
+            }
+            by_key[key] = rec
+        if uid_raw:
+            rec.setdefault("unique_id", uid_raw)
+            by_uid[uid_raw.lower()] = rec
+
+        if row.get("weight") not in (None, ""):
+            try:
+                rec["weight"] = float(str(row["weight"]).strip())
+            except ValueError:
+                pass
+        eff_var = (row.get("effect_or_variant") or "").strip()
+        if eff_var:
+            if tool == "rob2":
+                rec["effect_of_interest"] = "adhering" if "pp" in eff_var.lower() or "adher" in eff_var.lower() else "assignment"
+            else:
+                rec["variant"] = "B" if "b" in eff_var.lower() or "pp" in eff_var.lower() else "A"
+
+        override = (row.get("assessor_override") or row.get("human_override") or "").strip()
+        just = (row.get("override_justification") or "").strip()
+        pred_dir = (row.get("predicted_direction") or "").strip()
+        notes = (row.get("reviewer_notes") or "").strip()
+        sig_sum = (row.get("signaling_summary") or "").strip()
         verified = _is_truthy_verified(row.get("human_verified")) or bool(override)
         if not verified:
             unverified += 1
+
+        # Sync edited signaling_summary answers (including WN/SN/WY/SY/NA) if present
+        if sig_sum and dom and not dom.lower().startswith("overall"):
+            dom_dict = rec.setdefault("domains", {}).setdefault(
+                dom,
+                {"domain": dom, "rating": row.get("ai_rating") or "", "signaling_answers": []},
+            )
+            parsed_sig = _parse_signaling_summary(sig_sum)
+            existing_ans = {
+                str(sa.get("question_id")): sa
+                for sa in (dom_dict.get("signaling_answers") or [])
+                if isinstance(sa, dict) and sa.get("question_id")
+            }
+            changed_sig = False
+            for qid, new_ans in parsed_sig.items():
+                old_obj = existing_ans.get(qid)
+                if old_obj is None:
+                    existing_ans[qid] = SignalingAnswer(question_id=qid, domain=dom, answer=new_ans).model_dump(mode="json")
+                    changed_sig = True
+                elif str(old_obj.get("answer") or "").upper() != new_ans:
+                    old_obj["answer"] = new_ans
+                    changed_sig = True
+            if changed_sig:
+                dom_dict["signaling_answers"] = list(existing_ans.values())
+                sig_recompute.add(key)
+
         if override:
             if dom and dom in (rec.get("domains") or {}):
                 rec["domains"][dom]["rating"] = override
+                rec["domains"][dom]["assessor_judgement"] = override
+                if just:
+                    rec["domains"][dom]["override_justification"] = just
                 touched.add(key)
             elif dom and not dom.lower().startswith("overall"):
-                rec.setdefault("domains", {})[dom] = {"domain": dom, "rating": override, "signaling_answers": []}
+                rec.setdefault("domains", {})[dom] = {
+                    "domain": dom,
+                    "rating": override,
+                    "assessor_judgement": override,
+                    "override_justification": just,
+                    "signaling_answers": [],
+                }
                 touched.add(key)
             else:
                 rec["overall_rating"] = override
+                rec["assessor_overall"] = override
+                if just:
+                    rec["override_justification"] = just
             rec["human_override"] = override
             updated += 1
         elif verified:
             updated += 1
+
+        if dom and dom in (rec.get("domains") or {}):
+            if pred_dir:
+                rec["domains"][dom]["predicted_direction_of_bias"] = pred_dir
+            if notes:
+                rec["domains"][dom]["domain_note"] = notes
+        elif pred_dir:
+            rec["predicted_direction_of_bias"] = pred_dir
+
+        if just and not (dom and dom in (rec.get("domains") or {})):
+            rec["override_justification"] = just
         if verified:
             rec["human_verified"] = True
 
+    # Recompute domain scores if signaling answers changed without explicit domain override
+    for key in sig_recompute:
+        rec = by_key.get(key)
+        if not rec:
+            continue
+        all_ans: list[SignalingAnswer] = []
+        for dom_key, dom_obj in (rec.get("domains") or {}).items():
+            if not isinstance(dom_obj, dict):
+                continue
+            for sa in dom_obj.get("signaling_answers") or []:
+                if isinstance(sa, dict):
+                    all_ans.append(SignalingAnswer.model_validate(sa))
+        if tool == "rob2":
+            recomp = compute_rob2_from_signaling(
+                all_ans,
+                study_id=str(rec.get("study_id") or ""),
+                outcome=str(rec.get("outcome") or "Primary Outcome"),
+                unique_id=str(rec.get("unique_id") or ""),
+                effect_of_interest=str(rec.get("effect_of_interest") or "assignment"),
+                weight=float(rec.get("weight") or 1.0),
+            )
+        else:
+            recomp = compute_robins_i_from_signaling(
+                all_ans,
+                study_id=str(rec.get("study_id") or ""),
+                outcome=str(rec.get("outcome") or "Primary Outcome"),
+                unique_id=str(rec.get("unique_id") or ""),
+                version=str(rec.get("version") or "v2"),  # type: ignore[arg-type]
+                variant=str(rec.get("variant") or "A"),  # type: ignore[arg-type]
+                weight=float(rec.get("weight") or 1.0),
+                pre_specified_confounders=list(rec.get("pre_specified_confounders") or []),
+            )
+        for d_k, new_dom in recomp.domains.items():
+            cur_dom = rec.setdefault("domains", {}).get(d_k)
+            if isinstance(cur_dom, dict):
+                was_overridden = (
+                    cur_dom.get("assessor_judgement")
+                    and cur_dom.get("algorithm_judgement")
+                    and cur_dom.get("assessor_judgement") != cur_dom.get("algorithm_judgement")
+                ) or bool(cur_dom.get("override_justification"))
+                cur_dom["algorithm_judgement"] = new_dom.algorithm_judgement
+                cur_dom["signaling_answers"] = [sa.model_dump(mode="json") for sa in new_dom.signaling_answers]
+                if not was_overridden:
+                    cur_dom["rating"] = new_dom.rating
+                    cur_dom["assessor_judgement"] = new_dom.assessor_judgement
+            else:
+                rec["domains"][d_k] = new_dom.model_dump(mode="json")
+        touched.add(key)
+
     for key in touched:
-        rec = by_key[key]
-        dom_map = {k: v["rating"] for k, v in (rec.get("domains") or {}).items() if isinstance(v, dict) and v.get("rating")}
+        rec = by_key.get(key)
+        if not rec:
+            continue
+        dom_map = {
+            k: str(v.get("assessor_judgement") or v.get("rating") or "")
+            for k, v in (rec.get("domains") or {}).items()
+            if isinstance(v, dict) and (v.get("assessor_judgement") or v.get("rating"))
+        }
         if dom_map:
             if tool == "rob2":
                 overall, multi = score_rob2_overall(dom_map)  # type: ignore[arg-type]
                 rec["overall_rating"] = overall
+                rec["algorithm_overall"] = overall
+                rec["assessor_overall"] = overall
                 rec["multiple_some_concerns_note"] = multi
             else:
-                rec["overall_rating"] = score_robins_overall(dom_map)  # type: ignore[arg-type]
+                ov = score_robins_overall(dom_map)
+                rec["overall_rating"] = ov
+                rec["algorithm_overall"] = ov
+                rec["assessor_overall"] = ov
 
     issues: list[str] = []
     if require_human_verified and unverified > 0:
         issues.append(f"{csv_path.name}: {unverified} {tool} row(s) unverified.")
 
-    payload["results"] = list(by_key.values())
-    payload["study_count"] = len(payload["results"])
+    results_list = list({id(v): v for v in by_key.values()}.values())
+    if tool == "rob2":
+        try:
+            typed_r2 = [RoB2Result.model_validate(r) for r in results_list]
+            payload["weighted_summary"] = {
+                "itt": compute_rob2_weighted_summary(typed_r2, effect_of_interest="assignment"),
+                "pp": compute_rob2_weighted_summary(typed_r2, effect_of_interest="adhering"),
+                "all": compute_rob2_weighted_summary(typed_r2),
+            }
+        except Exception:
+            pass
+    else:
+        try:
+            typed_ri = [RobinsIResult.model_validate(r) for r in results_list]
+            if any(isinstance(r.get("domains"), dict) and set(r["domains"]) & set(ROBINS_I_V2_DOMAINS) for r in results_list):
+                payload["weighted_summary"] = {
+                    "variant_a": compute_robins_i_weighted_summary(typed_ri, variant_filter="A"),
+                    "variant_b": compute_robins_i_weighted_summary(typed_ri, variant_filter="B"),
+                    "all": compute_robins_i_weighted_summary(typed_ri),
+                }
+        except Exception:
+            pass
+
+    payload["results"] = results_list
+    payload["study_count"] = len(results_list)
     payload["locked"] = not issues
     meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return len(rows), updated, issues
+
+
+def sync_appraisal_xlsx(
+    xlsx_path: Path | str,
+    *,
+    meta_dir: Path | str,
+    tool: str = "rob2",
+    require_human_verified: bool = False,
+) -> SyncReport:
+    """Two-way sync from edited ``.xlsx`` workbook (``Summary`` + ``Signalling_Questions``) to ``meta/*.json``.
+
+    Parallels ``ROB2_IRPG_beta_v9.xlsm`` ``Module12.SummaryUpdate``: matches assessments by
+    case-insensitive ``Unique ID``, updates metadata, weights, edited signalling responses,
+    assessor overrides, justifications, predicted directions, and deterministically recomputes
+    overall ratings plus ITT/PP or Variant A/B weighted percentages.
+    """
+    import openpyxl
+
+    from meddraft_ai.appraisal.common import SignalingAnswer
+    from meddraft_ai.appraisal.rob2 import (
+        RoB2Result,
+        compute_rob2_from_signaling,
+        compute_rob2_weighted_summary,
+        score_rob2_overall,
+    )
+    from meddraft_ai.appraisal.robins_i import (
+        RobinsIResult,
+        compute_robins_i_from_signaling,
+        compute_robins_i_weighted_summary,
+        score_robins_v2_overall,
+    )
+
+    wb_path = Path(xlsx_path)
+    if not wb_path.is_file():
+        raise FileNotFoundError(f"Appraisal workbook not found: {wb_path}")
+
+    tool_norm = "rob2" if tool == "rob2" else "robins_i"
+    meta_filename = "rob2_results.json" if tool_norm == "rob2" else "robins_i_results.json"
+    m_dir = Path(meta_dir)
+    m_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = m_dir / meta_filename
+
+    payload: dict[str, Any] = (
+        json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        if meta_path.is_file()
+        else {"schema_version": "2.0", "tool": tool_norm, "results": []}
+    )
+    by_uid: dict[str, dict[str, Any]] = {}
+    for item in payload.get("results") or []:
+        if isinstance(item, dict) and item.get("study_id"):
+            uid = (str(item.get("unique_id") or "").strip() or f"{item['study_id']}__{item.get('outcome', 'Primary Outcome')}").lower()
+            by_uid[uid] = item
+
+    wb = openpyxl.load_workbook(wb_path, data_only=True)
+
+    # 1. Read Signalling_Questions edits grouped by case-insensitive unique_id
+    sig_rows_by_uid: dict[str, list[dict[str, Any]]] = {}
+    rows_processed = 0
+    if "Signalling_Questions" in wb.sheetnames:
+        ws_sig = wb["Signalling_Questions"]
+        headers = [str(ws_sig.cell(1, c).value or "").strip() for c in range(1, ws_sig.max_column + 1)]
+        for r in range(2, ws_sig.max_row + 1):
+            row_d = {headers[c]: ws_sig.cell(r, c + 1).value for c in range(len(headers)) if headers[c]}
+            uid_s = str(row_d.get("Unique ID") or "").strip()
+            if not uid_s:
+                continue
+            rows_processed += 1
+            sig_rows_by_uid.setdefault(uid_s.lower(), []).append(row_d)
+
+    # 2. Read Summary table edits (stop when blank separator before weighted summary table)
+    sum_by_uid: dict[str, dict[str, Any]] = {}
+    if "Summary" in wb.sheetnames:
+        ws_sum = wb["Summary"]
+        s_headers = [str(ws_sum.cell(1, c).value or "").strip() for c in range(1, ws_sum.max_column + 1)]
+        for r in range(2, ws_sum.max_row + 1):
+            first_cell = ws_sum.cell(r, 1).value
+            if first_cell is None or str(first_cell).strip() == "":
+                break
+            row_d = {s_headers[c]: ws_sum.cell(r, c + 1).value for c in range(len(s_headers)) if s_headers[c]}
+            sum_by_uid[str(first_cell).strip().lower()] = row_d
+
+    all_uids = list(dict.fromkeys([*by_uid.keys(), *sum_by_uid.keys(), *sig_rows_by_uid.keys()]))
+    updated = 0
+    unverified_cnt = 0
+    missing_override_justs: list[str] = []
+
+    for uid_low in all_uids:
+        existing = by_uid.get(uid_low, {})
+        s_row = sum_by_uid.get(uid_low, {})
+        q_rows = sig_rows_by_uid.get(uid_low, [])
+
+        uid_display = str(
+            s_row.get("Unique ID")
+            or (q_rows[0].get("Unique ID") if q_rows else "")
+            or existing.get("unique_id")
+            or uid_low
+        ).strip()
+        study_id = str(
+            s_row.get("Study ID")
+            or (q_rows[0].get("Study ID") if q_rows else "")
+            or existing.get("study_id")
+            or uid_display
+        ).strip()
+        outcome = str(
+            s_row.get("Outcome")
+            or (q_rows[0].get("Outcome") if q_rows else "")
+            or existing.get("outcome")
+            or "Primary Outcome"
+        ).strip()
+        weight_raw = s_row.get("Weight") if s_row.get("Weight") not in (None, "") else existing.get("weight", 1.0)
+        weight_val = float(weight_raw) if weight_raw not in (None, "") else 1.0
+
+        # Build updated signaling answer list
+        orig_ans_map: dict[str, dict[str, Any]] = {}
+        for dom_obj in (existing.get("domains") or {}).values():
+            if isinstance(dom_obj, dict):
+                for sa in dom_obj.get("signaling_answers") or []:
+                    if isinstance(sa, dict) and sa.get("question_id"):
+                        orig_ans_map[str(sa["question_id"])] = dict(sa)
+
+        sig_answers: list[SignalingAnswer] = []
+        sig_changed = False
+        explicit_dom_overrides: dict[str, str] = {}
+        dom_justs: dict[str, str] = {}
+        dom_dirs: dict[str, str] = {}
+        dom_notes: dict[str, str] = {}
+        verified = bool(existing.get("human_verified", False))
+
+        if q_rows:
+            for qr in q_rows:
+                qid = str(qr.get("Question ID") or "").strip()
+                dom = str(qr.get("Domain") or "").strip()
+                resp = str(qr.get("Response") or "").strip()
+                if qid:
+                    old_sa = orig_ans_map.get(qid, {})
+                    if old_sa and str(old_sa.get("answer") or "").strip().upper() != resp.upper():
+                        sig_changed = True
+                    pg_val = qr.get("Page")
+                    pg_int = int(pg_val) if str(pg_val or "").strip().isdigit() else old_sa.get("page")
+                    sig_answers.append(
+                        SignalingAnswer(
+                            question_id=qid,
+                            domain=dom,
+                            answer=resp or str(old_sa.get("answer") or "NI"),
+                            verbatim_quote=str(qr.get("Verbatim Quote") or old_sa.get("verbatim_quote") or ""),
+                            page=pg_int,
+                            rationale=str(qr.get("Rationale") or old_sa.get("rationale") or ""),
+                            quote_verified=bool(old_sa.get("quote_verified", True)),
+                        )
+                    )
+                if _is_truthy_verified(qr.get("Human Verified")) or str(qr.get("Human Override") or "").strip():
+                    verified = True
+                # Check Assessor Judgement vs Algorithm Judgement on Signalling_Questions
+                algo_col = str(qr.get("Algorithm Judgement") or "").strip()
+                ass_col = str(qr.get("Assessor Judgement") or "").strip()
+                ovr_col = str(qr.get("Human Override") or "").strip()
+                just_col = str(qr.get("Override Justification") or "").strip()
+                dir_col = str(qr.get("Predicted Direction") or "").strip()
+                if ovr_col and dom:
+                    explicit_dom_overrides[dom] = ovr_col
+                elif ass_col and algo_col and ass_col != algo_col and dom:
+                    explicit_dom_overrides[dom] = ass_col
+                if just_col and dom:
+                    dom_justs[dom] = just_col
+                if dir_col and dom:
+                    dom_dirs[dom] = dir_col
+        else:
+            for sa_d in orig_ans_map.values():
+                sig_answers.append(SignalingAnswer.model_validate(sa_d))
+
+        if not verified:
+            unverified_cnt += 1
+
+        # Apply Summary tab domain/note/overall overrides (Summary wins if modified vs existing)
+        dom_short_map = (
+            {
+                "D1": "D1_randomization",
+                "D2": "D2_deviations",
+                "D3": "D3_missing_data",
+                "D4": "D4_measurement",
+                "D5": "D5_reported_result",
+            }
+            if tool_norm == "rob2"
+            else {
+                "D1": "D1_confounding",
+                "D2": "D2_classification",
+                "D3": "D3_selection",
+                "D4": "D4_missing_data",
+                "D5": "D5_measurement",
+                "D6": "D6_reported_result",
+            }
+        )
+        for short_k, full_dom in dom_short_map.items():
+            if short_k in s_row and str(s_row[short_k] or "").strip():
+                sum_val = str(s_row[short_k]).strip()
+                prev_dom = (existing.get("domains") or {}).get(full_dom, {})
+                prev_rating = str(prev_dom.get("assessor_judgement") or prev_dom.get("rating") or "").strip()
+                if sum_val != prev_rating:
+                    explicit_dom_overrides[full_dom] = sum_val
+                    updated += 1
+                elif prev_dom.get("assessor_judgement") and prev_dom.get("algorithm_judgement") and prev_dom.get("assessor_judgement") != prev_dom.get("algorithm_judgement") and not sig_changed:
+                    explicit_dom_overrides.setdefault(full_dom, sum_val)
+            note_key = f"{short_k} Note"
+            if note_key in s_row and s_row[note_key] is not None:
+                dom_notes[full_dom] = str(s_row[note_key]).strip()
+
+        if tool_norm == "rob2":
+            eff_raw = s_row.get("Aim") or (q_rows[0].get("Effect of Interest") if q_rows else "") or existing.get("effect_of_interest") or "assignment"
+            prev_ov = str(existing.get("assessor_overall") or existing.get("overall_rating") or "").strip()
+            sum_ov = str(s_row.get("Overall") or "").strip()
+            manual_ov = sum_ov if (sum_ov and sum_ov != prev_ov and not sig_changed) else ""
+
+            res_obj = compute_rob2_from_signaling(
+                sig_answers,
+                unique_id=uid_display,
+                study_id=study_id,
+                assessor=str(s_row.get("Assessor") or existing.get("assessor") or ""),
+                reference=str(s_row.get("Reference") or existing.get("reference") or ""),
+                study_design=str(s_row.get("Study Design") or existing.get("study_design") or "parallel"),  # type: ignore[arg-type]
+                experimental=str(s_row.get("Experimental") or existing.get("experimental") or ""),
+                comparator=str(s_row.get("Comparator") or existing.get("comparator") or ""),
+                outcome=outcome,
+                results_text=str(s_row.get("Result") or existing.get("results_text") or ""),
+                effect_of_interest=str(eff_raw),
+                adhering_deviations=list(existing.get("adhering_deviations") or []),
+                weight=weight_val,
+                sources=list(existing.get("sources") or []),
+                protocol_linked=bool(existing.get("protocol_linked", False)),
+                protocol_summary=str(existing.get("protocol_summary") or ""),
+                assessor_domain_overrides=explicit_dom_overrides or None,  # type: ignore[arg-type]
+                domain_override_justifications=dom_justs or None,
+                domain_notes=dom_notes or None,
+                domain_directions=dom_dirs or None,
+                assessor_overall=manual_ov,
+                override_justification=str(s_row.get("Override Justification") or existing.get("override_justification") or ""),
+                overall_note=str(s_row.get("Overall Note") or existing.get("overall_note") or ""),
+                predicted_direction_of_bias=str(s_row.get("Predicted Direction") or existing.get("predicted_direction_of_bias") or ""),
+            ).model_copy(update={"human_verified": verified})
+            eff_map = {k: v.assessor_judgement or v.rating for k, v in res_obj.domains.items()}
+            if not manual_ov:
+                ov, multi = score_rob2_overall(eff_map)
+                res_obj = res_obj.model_copy(
+                    update={"overall_rating": ov, "assessor_overall": ov, "multiple_some_concerns_note": multi}
+                )
+        else:
+            var_raw = str(s_row.get("Variant") or (q_rows[0].get("Variant") if q_rows else "") or existing.get("variant") or "A")
+            var_letter: Any = "B" if "b" in var_raw.lower() else "A"
+            prev_ov = str(existing.get("assessor_overall") or existing.get("overall_rating") or "").strip()
+            sum_ov = str(s_row.get("Overall") or "").strip()
+            manual_ov = sum_ov if (sum_ov and sum_ov != prev_ov and not sig_changed) else ""
+
+            prelim_data = existing.get("preliminary")
+            from meddraft_ai.appraisal.robins_i import ConfounderEvaluationRecord, RobinsIPreliminaryConsiderations
+
+            prelim_obj = RobinsIPreliminaryConsiderations.model_validate(prelim_data) if isinstance(prelim_data, dict) else None
+            cf_objs = [
+                ConfounderEvaluationRecord.model_validate(c)
+                for c in (existing.get("confounding_factors") or [])
+                if isinstance(c, dict)
+            ]
+            res_obj = compute_robins_i_from_signaling(
+                sig_answers,
+                unique_id=uid_display,
+                study_id=study_id,
+                assessor=str(s_row.get("Assessor") or existing.get("assessor") or ""),
+                reference=str(s_row.get("Reference") or existing.get("reference") or ""),
+                outcome=outcome,
+                weight=weight_val,
+                version="v2",
+                variant=var_letter,
+                pre_specified_confounders=list(existing.get("pre_specified_confounders") or []),
+                co_interventions=list(existing.get("co_interventions") or []),
+                preliminary=prelim_obj,
+                confounding_factors=cf_objs,
+                assessor_domain_overrides=explicit_dom_overrides or None,
+                domain_override_justifications=dom_justs or None,
+                domain_directions=dom_dirs or None,
+                domain_notes=dom_notes or None,
+                assessor_overall=manual_ov,
+                override_justification=str(s_row.get("Override Justification") or existing.get("override_justification") or ""),
+                predicted_direction_of_bias=str(s_row.get("Predicted Direction") or existing.get("predicted_direction_of_bias") or ""),
+                require_override_justification=False,
+            ).model_copy(update={"human_verified": verified})
+            if not manual_ov and not res_obj.early_critical_stop:
+                eff_map = {k: v.assessor_judgement or v.rating for k, v in res_obj.domains.items()}
+                ov, _note = score_robins_v2_overall(eff_map)
+                res_obj = res_obj.model_copy(update={"overall_rating": ov, "assessor_overall": ov})
+            for d_name, d_obj in res_obj.domains.items():
+                if (
+                    d_obj.assessor_judgement
+                    and d_obj.algorithm_judgement
+                    and d_obj.assessor_judgement != d_obj.algorithm_judgement
+                    and not (d_obj.override_justification or "").strip()
+                ):
+                    missing_override_justs.append(f"{uid_display}:{d_name}")
+            if (
+                res_obj.assessor_overall
+                and res_obj.algorithm_overall
+                and res_obj.assessor_overall != res_obj.algorithm_overall
+                and not (res_obj.override_justification or "").strip()
+            ):
+                missing_override_justs.append(f"{uid_display}:Overall")
+
+        if sig_changed or s_row:
+            updated += 1
+        by_uid[uid_low] = res_obj.model_dump(mode="json")
+
+    results_list = list(by_uid.values())
+    if tool_norm == "rob2":
+        typed_r2 = [RoB2Result.model_validate(r) for r in results_list]
+        payload["weighted_summary"] = {
+            "itt": compute_rob2_weighted_summary(typed_r2, effect_of_interest="assignment"),
+            "pp": compute_rob2_weighted_summary(typed_r2, effect_of_interest="adhering"),
+            "all": compute_rob2_weighted_summary(typed_r2),
+        }
+    else:
+        typed_ri = [RobinsIResult.model_validate(r) for r in results_list]
+        payload["weighted_summary"] = {
+            "variant_a": compute_robins_i_weighted_summary(typed_ri, variant_filter="A"),
+            "variant_b": compute_robins_i_weighted_summary(typed_ri, variant_filter="B"),
+            "all": compute_robins_i_weighted_summary(typed_ri),
+        }
+
+    issues: list[str] = []
+    if require_human_verified and unverified_cnt > 0:
+        issues.append(f"{wb_path.name}: {unverified_cnt} {tool_norm} study assessment(s) unverified.")
+    if require_human_verified and missing_override_justs:
+        issues.append(
+            f"{wb_path.name}: missing override_justification for {', '.join(missing_override_justs)}."
+        )
+
+    payload["schema_version"] = "2.0"
+    payload["tool"] = tool_norm
+    payload["results"] = results_list
+    payload["study_count"] = len(results_list)
+    payload["locked"] = not issues
+    meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return SyncReport(
+        files_synced=[wb_path.name],
+        rows_processed=max(rows_processed, len(sum_by_uid)),
+        rows_updated=updated,
+        downstream_ready=not issues,
+        blocking_issues=issues,
+    )
+
 
 
 def _sync_jbi_nos_review(
