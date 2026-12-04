@@ -12,6 +12,7 @@ Attribution: Implements scoring layouts based on Higgins et al. (2019), Sterne e
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
 
@@ -27,6 +28,14 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from meddraft_ai.appraisal.common import (
     CONFLICT_HIGHLIGHT_HEX,
     AppraisalComparisonReport,
+)
+from meddraft_ai.appraisal.inspect_sr import (
+    INSPECT_SR_CHECKS_21,
+    INSPECT_SR_DOMAIN_TITLES,
+    INSPECT_SR_DOMAINS,
+    InspectSRStudyResult,
+    partition_inspect_sr_studies,
+    resolve_inspect_sr_judgement,
 )
 from meddraft_ai.appraisal.rob2 import (
     ROB2_DOMAIN_LABELS,
@@ -59,12 +68,18 @@ _CELL_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=
 _TRAFFIC_STYLES: dict[str, tuple[str, Font]] = {
     "Low": ("00FF00", Font(bold=True, color="000000")),
     ROBINS_I_V2_LOW_CONFOUNDING: ("00FF00", Font(bold=True, color="000000")),
+    "No concerns": ("00FF00", Font(bold=True, color="000000")),
+    "PASS": ("00FF00", Font(bold=True, color="000000")),
     "Some concerns": ("FFFF00", Font(bold=True, color="000000")),
     "Moderate": ("FFFF00", Font(bold=True, color="000000")),
+    "CONCERN": ("FFFF00", Font(bold=True, color="000000")),
     "High": ("FF0000", Font(bold=True, color="FFFFFF")),
     "Serious": ("FF0000", Font(bold=True, color="FFFFFF")),
+    "Serious concerns": ("FF0000", Font(bold=True, color="FFFFFF")),
+    "QUARANTINE": ("FF0000", Font(bold=True, color="FFFFFF")),
     "Critical": ("7F0000", Font(bold=True, color="FFFFFF")),
     ROBINS_I_V2_SKIPPED: ("D9D9D9", Font(italic=True, color="333333")),
+    "Not assessed (early termination)": ("D9D9D9", Font(italic=True, color="333333")),
     "No information": ("BFBFBF", Font(bold=True, color="000000")),
 }
 
@@ -139,32 +154,47 @@ def _write_conflicts_sheet(
             ]
         )
         ws.cell(2, 7).fill = PatternFill("solid", fgColor="E2EFDA")
-        _auto_size_columns(ws)
-        return
+    else:
+        for c in conflicts_report.conflicts:
+            ws.append(
+                [
+                    c.unique_id,
+                    c.study_id,
+                    c.outcome,
+                    c.tool,
+                    c.field_type,
+                    c.field_name,
+                    c.reviewer_1_value,
+                    c.reviewer_2_value,
+                    c.consensus_value,
+                    c.resolved_by,
+                    c.resolution_notes,
+                ]
+            )
+            r_idx = ws.max_row
+            for ci in range(1, len(headers) + 1):
+                ws.cell(r_idx, ci).border = _CELL_BORDER
+            ws.cell(r_idx, 7).fill = conflict_fill
+            ws.cell(r_idx, 8).fill = conflict_fill
+            ws.cell(r_idx, 7).font = Font(bold=True, color="000000")
+            ws.cell(r_idx, 8).font = Font(bold=True, color="000000")
 
-    for c in conflicts_report.conflicts:
-        ws.append(
-            [
-                c.unique_id,
-                c.study_id,
-                c.outcome,
-                c.tool,
-                c.field_type,
-                c.field_name,
-                c.reviewer_1_value,
-                c.reviewer_2_value,
-                c.consensus_value,
-                c.resolved_by,
-                c.resolution_notes,
-            ]
-        )
-        r_idx = ws.max_row
-        for ci in range(1, len(headers) + 1):
-            ws.cell(r_idx, ci).border = _CELL_BORDER
-        ws.cell(r_idx, 7).fill = conflict_fill
-        ws.cell(r_idx, 8).fill = conflict_fill
-        ws.cell(r_idx, 7).font = Font(bold=True, color="000000")
-        ws.cell(r_idx, 8).font = Font(bold=True, color="000000")
+    ws.append([])
+    ws.append(
+        [
+            "RECONCILIATION_METRICS",
+            f"Matched: {conflicts_report.matched_records}",
+            f"Conflicts: {conflicts_report.conflict_count}",
+            f"Unresolved: {conflicts_report.unresolved_conflict_count}",
+            f"Agreement (%): {conflicts_report.exact_agreement_pct if conflicts_report.exact_agreement_pct is not None else 'N/A'}",
+            f"Weighted Kappa: {conflicts_report.weighted_kappa if conflicts_report.weighted_kappa is not None else 'N/A'}",
+            ", ".join(conflicts_report.kappa_scale) if conflicts_report.kappa_scale else "",
+        ]
+    )
+    m_row = ws.max_row
+    for ci in range(1, 8):
+        ws.cell(m_row, ci).fill = _SUBHEADER_FILL
+        ws.cell(m_row, ci).font = _SUBHEADER_FONT
 
     _auto_size_columns(ws)
 
@@ -852,20 +882,262 @@ def export_robins_i_workbook(
     return out
 
 
+def export_inspect_sr_workbook(
+    results: Sequence[InspectSRStudyResult],
+    out_path: Path | str,
+    *,
+    conflicts_report: Optional[AppraisalComparisonReport] = None,
+    sensitivity_mode: Literal["strict_primary", "inclusive_primary"] = "strict_primary",
+) -> Path:
+    """Export 6-tab INSPECT-SR v1.1.2 workbook (``Summary``, ``Check_Matrix_21``, ``Forensic_Math_Audit``, ``PostPub_Recheck_Log``, ``Conflicts``, ``Author_IPD_Log``)."""
+    wb = openpyxl.Workbook()
+    part = partition_inspect_sr_studies(results, mode=sensitivity_mode)
+    prim_set = set(part.primary_analysis_ids)
+
+    # Sheet 1: Summary
+    ws_sum = wb.active
+    ws_sum.title = "Summary"
+    sum_headers = [
+        "Unique ID",
+        "Study ID",
+        "Assessor",
+        "Reference",
+        "D1 Post-Pub",
+        "D2 Conduct/Gov",
+        "D3 Text/Figures",
+        "D4 Results",
+        "Overall Judgement",
+        "Legacy Status",
+        "Early Terminated",
+        "Early Stop Check",
+        "Primary Analysis",
+        "Sensitivity Partition",
+        "Human Verified",
+        "Overall Justification",
+    ]
+    ws_sum.append(sum_headers)
+    _style_header_row(ws_sum, 1, len(sum_headers))
+    ws_sum.freeze_panes = "A2"
+
+    for res in results:
+        uid = res.unique_id or f"{res.study_id}__inspect_sr"
+        ov_j = resolve_inspect_sr_judgement(res)
+        d_vals = [
+            str(res.domains[d].judgement) if d in res.domains else "Unclear"
+            for d in INSPECT_SR_DOMAINS
+        ]
+        in_prim = "Include" if res.study_id in prim_set else "Exclude"
+        sens_lbl = "Excluded (Serious concerns)" if ov_j == "Serious concerns" else ("Sensitivity toggle (Some concerns)" if ov_j == "Some concerns" else "Core (No concerns)")
+        ws_sum.append(
+            [
+                uid,
+                res.study_id,
+                res.assessor,
+                res.reference,
+                *d_vals,
+                ov_j,
+                res.status,
+                "true" if res.early_terminated else "false",
+                res.early_termination_check,
+                in_prim,
+                sens_lbl,
+                "true" if res.human_verified else "false",
+                res.overall_justification,
+            ]
+        )
+        rr = ws_sum.max_row
+        for c in range(1, len(sum_headers) + 1):
+            ws_sum.cell(rr, c).border = _CELL_BORDER
+        for c_idx in (5, 6, 7, 8, 9, 10):
+            _apply_judgement_style(ws_sum.cell(rr, c_idx), str(ws_sum.cell(rr, c_idx).value or ""))
+    _auto_size_columns(ws_sum)
+
+    # Sheet 2: Check_Matrix_21 (with Excel DataValidation dropdowns)
+    ws_chk = wb.create_sheet("Check_Matrix_21")
+    chk_headers = [
+        "Unique ID",
+        "Study ID",
+        "Domain",
+        "Domain Title",
+        "Check ID",
+        "Official Question",
+        "Response",
+        "Domain Judgement",
+        "Overall Judgement",
+        "Reviewer Comments",
+        "Verbatim Quote",
+        "Page",
+        "Human Verified",
+    ]
+    ws_chk.append(chk_headers)
+    _style_header_row(ws_chk, 1, len(chk_headers))
+    ws_chk.freeze_panes = "A2"
+
+    dv_resp = DataValidation(
+        type="list",
+        formula1='"Yes,No,Unclear,Not applicable,Not assessed (early termination)"',
+        allow_blank=True,
+    )
+    dv_judg = DataValidation(
+        type="list",
+        formula1='"No concerns,Some concerns,Serious concerns,Not assessed (early termination)"',
+        allow_blank=True,
+    )
+    ws_chk.add_data_validation(dv_resp)
+    ws_chk.add_data_validation(dv_judg)
+
+    for res in results:
+        uid = res.unique_id or f"{res.study_id}__inspect_sr"
+        ov_j = resolve_inspect_sr_judgement(res)
+        chk_lookup: dict[str, Any] = {}
+        for dom_obj in res.domains.values():
+            for ch in dom_obj.checks:
+                chk_lookup[ch.check_id] = ch
+        for cid, dom_k, qtxt in INSPECT_SR_CHECKS_21:
+            ch_obj = chk_lookup.get(cid)
+            d_obj = res.domains.get(dom_k)
+            ws_chk.append(
+                [
+                    uid,
+                    res.study_id,
+                    dom_k,
+                    INSPECT_SR_DOMAIN_TITLES.get(dom_k, dom_k),
+                    cid,
+                    qtxt,
+                    ch_obj.response if ch_obj else "Unclear",
+                    d_obj.judgement if d_obj else "",
+                    ov_j,
+                    ch_obj.reviewer_comments if ch_obj else "",
+                    ch_obj.verbatim_quote if ch_obj else "",
+                    ch_obj.page if (ch_obj and ch_obj.page is not None) else "",
+                    "true" if res.human_verified else "false",
+                ]
+            )
+            rr = ws_chk.max_row
+            dv_resp.add(ws_chk.cell(rr, 7))
+            dv_judg.add(ws_chk.cell(rr, 8))
+            dv_judg.add(ws_chk.cell(rr, 9))
+            _apply_judgement_style(ws_chk.cell(rr, 8), str(ws_chk.cell(rr, 8).value or ""))
+            _apply_judgement_style(ws_chk.cell(rr, 9), ov_j)
+    _auto_size_columns(ws_chk)
+
+    # Sheet 3: Forensic_Math_Audit
+    ws_for = wb.create_sheet("Forensic_Math_Audit")
+    for_headers = ["Unique ID", "Study ID", "Check / Code", "Severity / Status", "Summary", "Forensic Payload JSON"]
+    ws_for.append(for_headers)
+    _style_header_row(ws_for, 1, len(for_headers))
+    ws_for.freeze_panes = "A2"
+    for res in results:
+        uid = res.unique_id or f"{res.study_id}__inspect_sr"
+        for flg in res.flags:
+            ws_for.append([uid, res.study_id, flg.code, flg.severity, flg.message, flg.evidence])
+        for fk, fval in (res.forensic_audit or {}).items():
+            ws_for.append([uid, res.study_id, fk, "AUDIT", "", json.dumps(fval, ensure_ascii=False, default=str)])
+    _auto_size_columns(ws_for)
+
+    # Sheet 4: PostPub_Recheck_Log
+    ws_rec = wb.create_sheet("PostPub_Recheck_Log")
+    rec_headers = [
+        "Unique ID",
+        "Study ID",
+        "Retraction Status",
+        "Registration Timing",
+        "Initial Check Date",
+        "Pre-Sub 1.1 Recheck",
+        "Pre-Sub 1.2 Recheck",
+        "Post-MA 4.7 Recheck",
+        "Recheck Notes",
+    ]
+    ws_rec.append(rec_headers)
+    _style_header_row(ws_rec, 1, len(rec_headers))
+    ws_rec.freeze_panes = "A2"
+    for res in results:
+        uid = res.unique_id or f"{res.study_id}__inspect_sr"
+        lg = res.recheck_log
+        ws_rec.append(
+            [
+                uid,
+                res.study_id,
+                res.retraction_status,
+                res.registration_timing,
+                lg.initial_check_date,
+                lg.presubmission_recheck_1_1_date,
+                lg.presubmission_recheck_1_2_date,
+                lg.post_meta_analysis_recheck_4_7_date,
+                lg.recheck_notes,
+            ]
+        )
+    _auto_size_columns(ws_rec)
+
+    # Sheet 5: Conflicts (always included if supplied, else summary stub)
+    if conflicts_report is not None:
+        _write_conflicts_sheet(wb, conflicts_report)
+    else:
+        _write_conflicts_sheet(
+            wb,
+            AppraisalComparisonReport(tool="inspect_sr", matched_records=len(results), conflict_count=0),
+        )
+
+    # Sheet 6: Author_IPD_Log
+    ws_ipd = wb.create_sheet("Author_IPD_Log")
+    ipd_headers = [
+        "Unique ID",
+        "Study ID",
+        "Authors Contacted",
+        "Contact Date",
+        "Author Response Summary",
+        "IPD Requested",
+        "IPD Received",
+        "Cochrane Journal Report Status",
+        "Journal Report Date",
+    ]
+    ws_ipd.append(ipd_headers)
+    _style_header_row(ws_ipd, 1, len(ipd_headers))
+    ws_ipd.freeze_panes = "A2"
+    for res in results:
+        uid = res.unique_id or f"{res.study_id}__inspect_sr"
+        corr = res.correspondence
+        ws_ipd.append(
+            [
+                uid,
+                res.study_id,
+                "Yes" if corr.authors_contacted else "No",
+                corr.contact_date,
+                corr.author_response_summary,
+                "Yes" if corr.ipd_requested else "No",
+                "Yes" if corr.ipd_received else "No",
+                corr.cochrane_journal_report_status,
+                corr.journal_report_date,
+            ]
+        )
+    _auto_size_columns(ws_ipd)
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out)
+    return out
+
+
 def export_appraisal_workbook(
     results: Sequence[Any],
     *,
-    tool: Literal["rob2", "robins-i", "robins_i"],
+    tool: Literal["rob2", "robins-i", "robins_i", "inspect-sr", "inspect_sr"],
     out_path: Path | str,
     conflicts_report: Optional[AppraisalComparisonReport] = None,
 ) -> Path:
-    """Dispatch workbook generation for either RoB 2.0 or ROBINS-I V2."""
+    """Dispatch workbook generation for RoB 2.0, ROBINS-I V2, or INSPECT-SR v1.1.2."""
     if tool == "rob2":
         typed_r2 = [
             r if isinstance(r, RoB2Result) else RoB2Result.model_validate(r)
             for r in results
         ]
         return export_rob2_workbook(typed_r2, out_path, conflicts_report=conflicts_report)
+    if tool in {"inspect-sr", "inspect_sr"}:
+        typed_insp = [
+            r if isinstance(r, InspectSRStudyResult) else InspectSRStudyResult.model_validate(r)
+            for r in results
+        ]
+        return export_inspect_sr_workbook(typed_insp, out_path, conflicts_report=conflicts_report)
     typed_ri = [
         r if isinstance(r, RobinsIResult) else RobinsIResult.model_validate(r)
         for r in results
@@ -895,12 +1167,18 @@ def _shade_docx_cell(cell: Any, fill_hex: str) -> None:
 _DOCX_JUDGEMENT_HEX: dict[str, tuple[str, RGBColor]] = {
     "Low": ("C6EFCE", RGBColor(0x00, 0x61, 0x00)),
     ROBINS_I_V2_LOW_CONFOUNDING: ("C6EFCE", RGBColor(0x00, 0x61, 0x00)),
+    "No concerns": ("C6EFCE", RGBColor(0x00, 0x61, 0x00)),
+    "PASS": ("C6EFCE", RGBColor(0x00, 0x61, 0x00)),
     "Some concerns": ("FFEB9C", RGBColor(0x9C, 0x65, 0x00)),
     "Moderate": ("FFEB9C", RGBColor(0x9C, 0x65, 0x00)),
+    "CONCERN": ("FFEB9C", RGBColor(0x9C, 0x65, 0x00)),
     "High": ("FFC7CE", RGBColor(0x9C, 0x00, 0x06)),
     "Serious": ("FFC7CE", RGBColor(0x9C, 0x00, 0x06)),
+    "Serious concerns": ("FFC7CE", RGBColor(0x9C, 0x00, 0x06)),
+    "QUARANTINE": ("FFC7CE", RGBColor(0x9C, 0x00, 0x06)),
     "Critical": ("7F0000", RGBColor(0xFF, 0xFF, 0xFF)),
     ROBINS_I_V2_SKIPPED: ("E7E6E6", RGBColor(0x33, 0x33, 0x33)),
+    "Not assessed (early termination)": ("E7E6E6", RGBColor(0x33, 0x33, 0x33)),
     "No information": ("D9D9D9", RGBColor(0x33, 0x33, 0x33)),
 }
 
@@ -930,14 +1208,156 @@ def _write_docx_cell(cell: Any, text: str, *, rating: Optional[str] = None, bold
         run.bold = True
 
 
+def export_inspect_sr_docx(
+    results: Sequence[InspectSRStudyResult],
+    out_path: Path | str,
+    *,
+    title: Optional[str] = None,
+    sensitivity_mode: Literal["strict_primary", "inclusive_primary"] = "strict_primary",
+) -> Path:
+    """Export official Editable Template for INSPECT-SR Word tables, Characteristics of Studies, and Cochrane journal-reporting letter stubs."""
+    typed = [r if isinstance(r, InspectSRStudyResult) else InspectSRStudyResult.model_validate(r) for r in results]
+    part = partition_inspect_sr_studies(typed, mode=sensitivity_mode)
+
+    doc = Document()
+    for sec in doc.sections:
+        sec.left_margin = Inches(0.6)
+        sec.right_margin = Inches(0.6)
+    doc.styles["Normal"].font.name = "Calibri"
+    doc.styles["Normal"].font.size = Pt(10)
+
+    doc.add_heading(title or "Supplementary Appendix: INSPECT-SR v1.1.2 Trustworthiness Assessments", level=1)
+    attr_p = doc.add_paragraph(
+        "Trustworthiness evaluation conducted following Wilkinson et al. (BMJ 2026;394:e100611; v1.1.2) "
+        "and RAISE responsible AI principles. Assessments reflect methodological trustworthiness for synthesis inclusion, not misconduct determinations."
+    )
+    attr_p.runs[0].italic = True
+
+    doc.add_heading("1. Study-Level INSPECT-SR Overview Matrix", level=2)
+    ov_headers = ["Study ID", "D1 Post-Pub", "D2 Conduct", "D3 Text/Figs", "D4 Results", "Overall Judgement", "Early Term", "Synthesis Routing"]
+    ov_tbl = doc.add_table(rows=1, cols=len(ov_headers))
+    ov_tbl.style = "Table Grid"
+    _populate_header_row(ov_tbl, ov_headers)
+    prim_set = set(part.primary_analysis_ids)
+    for res in typed:
+        ov_j = resolve_inspect_sr_judgement(res)
+        rc = ov_tbl.add_row().cells
+        _write_docx_cell(rc[0], res.study_id)
+        for ci, dk in enumerate(INSPECT_SR_DOMAINS, start=1):
+            d_val = str(res.domains[dk].judgement) if dk in res.domains else "Unclear"
+            _write_docx_cell(rc[ci], d_val, rating=d_val)
+        _write_docx_cell(rc[5], ov_j, rating=ov_j)
+        _write_docx_cell(rc[6], f"Yes ({res.early_termination_check})" if res.early_terminated else "No")
+        routing = "Excluded (Serious concerns)" if ov_j == "Serious concerns" else ("Primary" if res.study_id in prim_set else "Sensitivity only")
+        _write_docx_cell(rc[7], routing)
+
+    doc.add_heading("2. Per-Study Official INSPECT-SR Editable Templates (21 Checks)", level=2)
+    for s_idx, res in enumerate(typed, start=1):
+        ov_j = resolve_inspect_sr_judgement(res)
+        doc.add_heading(f"2.{s_idx} {res.study_id} ({ov_j})", level=3)
+
+        chk_lookup: dict[str, Any] = {}
+        for dom_obj in res.domains.values():
+            for ch in dom_obj.checks:
+                chk_lookup[ch.check_id] = ch
+
+        # Table A: Domains 1-3 (matching Editable template for INSPECT-SR.docx Table 0)
+        tbl_1_3 = doc.add_table(rows=1, cols=4)
+        tbl_1_3.style = "Table Grid"
+        _populate_header_row(tbl_1_3, ["Domain", "Check", "Reviewer comments", "Response"])
+        for dk in ("D1_post_publication", "D2_conduct_governance", "D3_text_figures"):
+            d_title = INSPECT_SR_DOMAIN_TITLES[dk].replace("Domain 1: ", "").replace("Domain 2: ", "").replace("Domain 3: ", "")
+            d_obj = res.domains.get(dk)
+            for cid, d_key, qtxt in INSPECT_SR_CHECKS_21:
+                if d_key != dk:
+                    continue
+                ch = chk_lookup.get(cid)
+                rc = tbl_1_3.add_row().cells
+                _write_docx_cell(rc[0], d_title)
+                _write_docx_cell(rc[1], qtxt)
+                _write_docx_cell(rc[2], ch.reviewer_comments if ch else "")
+                _write_docx_cell(rc[3], ch.response if ch else "Unclear")
+            rc_j = tbl_1_3.add_row().cells
+            dj_val = str(d_obj.judgement) if d_obj else "Unclear"
+            _write_docx_cell(rc_j[0], "")
+            _write_docx_cell(rc_j[1], "Overall domain judgement", bold=True)
+            _write_docx_cell(rc_j[2], d_obj.rationale if d_obj else "")
+            _write_docx_cell(rc_j[3], dj_val, rating=dj_val)
+
+        # Table B: Domain 4 + Overall Study Judgement (matching Editable template Table 1)
+        tbl_4 = doc.add_table(rows=1, cols=4)
+        tbl_4.style = "Table Grid"
+        _populate_header_row(tbl_4, ["Domain", "Check", "Reviewer comments", "Response"])
+        d4_title = "Inspecting results in the study"
+        d4_obj = res.domains.get("D4_results")
+        for cid, d_key, qtxt in INSPECT_SR_CHECKS_21:
+            if d_key != "D4_results":
+                continue
+            ch = chk_lookup.get(cid)
+            rc = tbl_4.add_row().cells
+            _write_docx_cell(rc[0], d4_title)
+            _write_docx_cell(rc[1], qtxt)
+            _write_docx_cell(rc[2], ch.reviewer_comments if ch else "")
+            _write_docx_cell(rc[3], ch.response if ch else "Unclear")
+        rc_d4 = tbl_4.add_row().cells
+        d4_j = str(d4_obj.judgement) if d4_obj else "Unclear"
+        _write_docx_cell(rc_d4[0], "")
+        _write_docx_cell(rc_d4[1], "Overall domain judgement", bold=True)
+        _write_docx_cell(rc_d4[2], d4_obj.rationale if d4_obj else "")
+        _write_docx_cell(rc_d4[3], d4_j, rating=d4_j)
+
+        rc_ov = tbl_4.add_row().cells
+        _write_docx_cell(rc_ov[0], "")
+        _write_docx_cell(rc_ov[1], "Overall study judgement", bold=True)
+        _write_docx_cell(rc_ov[2], res.overall_justification)
+        _write_docx_cell(rc_ov[3], ov_j, rating=ov_j)
+
+    doc.add_heading("3. Characteristics of Included & Excluded Studies Trustworthiness Summary", level=2)
+    char_tbl = doc.add_table(rows=1, cols=4)
+    char_tbl.style = "Table Grid"
+    _populate_header_row(char_tbl, ["Study ID", "Status", "Routing", "Summary Basis & Author Correspondence"])
+    for res in typed:
+        ov_j = resolve_inspect_sr_judgement(res)
+        rc = char_tbl.add_row().cells
+        section = "Excluded Studies" if ov_j == "Serious concerns" else "Included Studies"
+        _write_docx_cell(rc[0], res.study_id)
+        _write_docx_cell(rc[1], ov_j, rating=ov_j)
+        _write_docx_cell(rc[2], section)
+        corr_txt = f" Authors contacted: {'Yes' if res.correspondence.authors_contacted else 'No'}."
+        _write_docx_cell(rc[3], f"{res.overall_justification}{corr_txt}".strip())
+
+    serious_trials = [r for r in typed if resolve_inspect_sr_judgement(r) == "Serious concerns"]
+    if serious_trials:
+        doc.add_heading("4. Cochrane Journal-Concern Communication Stub (Serious Concerns Trials)", level=2)
+        for sr in serious_trials:
+            doc.add_paragraph(
+                f"To the Editor-in-Chief: During preparation of an evidence synthesis using INSPECT-SR v1.1.2, "
+                f"our review team identified potential methodological/data integrity concerns warranting editorial verification "
+                f"for '{sr.study_id}' ({sr.reference or 'reference unrecorded'}). Basis: {sr.overall_justification}. "
+                "No attribution of misconduct or intent is made; we respectfully request editorial clarification or raw data verification."
+            )
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(out))
+    return out
+
+
 def export_appraisal_docx(
     results: Sequence[Any],
     *,
-    tool: Literal["rob2", "robins-i", "robins_i"],
+    tool: Literal["rob2", "robins-i", "robins_i", "inspect-sr", "inspect_sr"],
     out_path: Path | str,
     title: Optional[str] = None,
 ) -> Path:
     """Generate submission-ready supplementary ``.docx`` appendix with repeating ``w:tblHeader``."""
+    if tool in {"inspect-sr", "inspect_sr"}:
+        typed_insp = [
+            r if isinstance(r, InspectSRStudyResult) else InspectSRStudyResult.model_validate(r)
+            for r in results
+        ]
+        return export_inspect_sr_docx(typed_insp, out_path, title=title)
+
     doc = Document()
     for sec in doc.sections:
         sec.left_margin = Inches(0.6)

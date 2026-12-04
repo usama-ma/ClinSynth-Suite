@@ -451,20 +451,36 @@ def _sync_inspect_sr_review(
         if isinstance(r, dict) and r.get("study_id")
     }
 
+    v112_to_legacy = {
+        "no concerns": "PASS",
+        "some concerns": "CONCERN",
+        "serious concerns": "QUARANTINE",
+    }
+    legacy_to_v112 = {
+        "PASS": "No concerns",
+        "CONCERN": "Some concerns",
+        "QUARANTINE": "Serious concerns",
+    }
+
     updated = 0
     unverified = 0
     for row in rows:
         sid = (row.get("study_id") or "").strip()
         if not sid:
             continue
-        override = (row.get("human_override") or "").strip().upper()
+        raw_ovr = (row.get("human_override") or "").strip()
+        ovr_upper = raw_ovr.upper()
+        ovr_v112_mapped = v112_to_legacy.get(raw_ovr.lower(), "")
+        override = ovr_v112_mapped or (ovr_upper if ovr_upper in {"PASS", "CONCERN", "QUARANTINE"} else "")
+
         verified = _is_truthy_verified(row.get("human_verified")) or bool(override)
         if not verified:
             unverified += 1
         rec = by_id.setdefault(sid, {"study_id": sid, "status": row.get("ai_rating") or "CONCERN"})
         if override in {"PASS", "CONCERN", "QUARANTINE"}:
             rec["status"] = override
-            rec["human_override"] = override
+            rec["overall_judgement"] = legacy_to_v112[override]
+            rec["human_override"] = raw_ovr if ovr_v112_mapped else override
             rec["exclude_in_primary_sensitivity"] = override == "QUARANTINE"
             rec["exclude_in_sensitivity_analysis"] = override in {"CONCERN", "QUARANTINE"}
             updated += 1
@@ -483,6 +499,11 @@ def _sync_inspect_sr_review(
         "PASS": sum(1 for r in results_list if r.get("status") == "PASS"),
         "CONCERN": sum(1 for r in results_list if r.get("status") == "CONCERN"),
         "QUARANTINE": sum(1 for r in results_list if r.get("status") == "QUARANTINE"),
+    }
+    payload["v1_1_2_summary_counts"] = {
+        "No concerns": payload["summary_counts"]["PASS"],
+        "Some concerns": payload["summary_counts"]["CONCERN"],
+        "Serious concerns": payload["summary_counts"]["QUARANTINE"],
     }
     payload["locked"] = not issues
     meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -768,12 +789,13 @@ def sync_appraisal_xlsx(
     tool: str = "rob2",
     require_human_verified: bool = False,
 ) -> SyncReport:
-    """Two-way sync from edited ``.xlsx`` workbook (``Summary`` + ``Signalling_Questions``) to ``meta/*.json``.
+    """Two-way sync from edited ``.xlsx`` workbook to ``meta/*.json``.
 
-    Parallels ``ROB2_IRPG_beta_v9.xlsm`` ``Module12.SummaryUpdate``: matches assessments by
-    case-insensitive ``Unique ID``, updates metadata, weights, edited signalling responses,
-    assessor overrides, justifications, predicted directions, and deterministically recomputes
-    overall ratings plus ITT/PP or Variant A/B weighted percentages.
+    Supports RoB 2.0, ROBINS-I V2, INSPECT-SR v1.1.2 (``Summary``, ``Check_Matrix_21``,
+    ``PostPub_Recheck_Log``, ``Author_IPD_Log``), and GRADE (``Evidence_Profile`` /
+    ``Summary_of_Findings``). Matches assessments case-insensitively, ingests edited
+    judgements/responses/logs/verifications, and deterministically recomputes downstream
+    summaries.
     """
     import openpyxl
 
@@ -795,7 +817,21 @@ def sync_appraisal_xlsx(
     if not wb_path.is_file():
         raise FileNotFoundError(f"Appraisal workbook not found: {wb_path}")
 
-    tool_norm = "rob2" if tool == "rob2" else "robins_i"
+    tool_key = (tool or "rob2").strip().lower().replace("-", "_")
+    if tool_key == "inspect_sr":
+        return sync_inspect_sr_xlsx(
+            wb_path,
+            meta_dir=meta_dir,
+            require_human_verified=require_human_verified,
+        )
+    if tool_key == "grade":
+        return sync_grade_xlsx(
+            wb_path,
+            meta_dir=meta_dir,
+            require_human_verified=require_human_verified,
+        )
+
+    tool_norm = "rob2" if tool_key == "rob2" else "robins_i"
     meta_filename = "rob2_results.json" if tool_norm == "rob2" else "robins_i_results.json"
     m_dir = Path(meta_dir)
     m_dir.mkdir(parents=True, exist_ok=True)
@@ -1100,6 +1136,519 @@ def sync_appraisal_xlsx(
     return SyncReport(
         files_synced=[wb_path.name],
         rows_processed=max(rows_processed, len(sum_by_uid)),
+        rows_updated=updated,
+        downstream_ready=not issues,
+        blocking_issues=issues,
+    )
+
+
+def sync_inspect_sr_xlsx(
+    xlsx_path: Path | str,
+    *,
+    meta_dir: Path | str,
+    require_human_verified: bool = False,
+) -> SyncReport:
+    """Two-way sync from edited ``INSPECT_SR_Assessment.xlsx`` back to ``meta/inspect_sr_results.json``."""
+    import openpyxl
+
+    from meddraft_ai.appraisal.inspect_sr import (
+        INSPECT_SR_DOMAIN_TITLES,
+        InspectSRStudyResult,
+        partition_inspect_sr_studies,
+        resolve_inspect_sr_judgement,
+    )
+
+    wb_path = Path(xlsx_path)
+    if not wb_path.is_file():
+        raise FileNotFoundError(f"INSPECT-SR workbook not found: {wb_path}")
+
+    m_dir = Path(meta_dir)
+    m_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = m_dir / "inspect_sr_results.json"
+
+    payload: dict[str, Any] = (
+        json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        if meta_path.is_file()
+        else {"schema_version": "2.0", "tool": "inspect_sr", "version": "1.1.2", "results": []}
+    )
+    records_list: list[dict[str, Any]] = [
+        item for item in (payload.get("results") or []) if isinstance(item, dict) and item.get("study_id")
+    ]
+    by_uid: dict[str, dict[str, Any]] = {}
+    by_sid: dict[str, dict[str, Any]] = {}
+    for item in records_list:
+        sid = str(item["study_id"]).strip()
+        uid = (str(item.get("unique_id") or "").strip() or f"{sid}__inspect_sr").lower()
+        by_uid[uid] = item
+        by_sid[sid.lower()] = item
+
+    def _get_record(uid_raw: str, sid_raw: str) -> Optional[dict[str, Any]]:
+        uid_k = uid_raw.strip().lower()
+        sid_k = sid_raw.strip().lower()
+        if uid_k and uid_k in by_uid:
+            return by_uid[uid_k]
+        if sid_k and sid_k in by_sid:
+            return by_sid[sid_k]
+        if not sid_raw.strip():
+            return None
+        new_rec: dict[str, Any] = {
+            "study_id": sid_raw.strip(),
+            "unique_id": uid_raw.strip() or f"{sid_raw.strip()}__inspect_sr",
+            "status": "PASS",
+            "overall_judgement": "No concerns",
+            "domains": {},
+            "recheck_log": {},
+            "correspondence": {},
+            "human_verified": False,
+        }
+        records_list.append(new_rec)
+        by_uid[new_rec["unique_id"].lower()] = new_rec
+        by_sid[sid_k] = new_rec
+        return new_rec
+
+    def _row_val(row: tuple[Any, ...], h_map: dict[str, int], col: str) -> Any:
+        idx = h_map.get(col)
+        if idx is None or idx >= len(row):
+            return None
+        return row[idx]
+
+    def _row_str(row: tuple[Any, ...], h_map: dict[str, int], col: str) -> str:
+        val = _row_val(row, h_map, col)
+        return "" if val is None else str(val).strip()
+
+    judgement_norm_map = {
+        "no concerns": "No concerns",
+        "some concerns": "Some concerns",
+        "serious concerns": "Serious concerns",
+        "pass": "No concerns",
+        "concern": "Some concerns",
+        "quarantine": "Serious concerns",
+    }
+    status_from_judgement = {
+        "No concerns": ("PASS", False, False),
+        "Some concerns": ("CONCERN", False, True),
+        "Serious concerns": ("QUARANTINE", True, True),
+    }
+
+    wb = openpyxl.load_workbook(wb_path, data_only=True)
+    rows_processed = 0
+    updated = 0
+
+    if "Summary" in wb.sheetnames:
+        ws_sum = wb["Summary"]
+        hdr = next(ws_sum.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        h_map = {str(h).strip(): idx for idx, h in enumerate(hdr) if h is not None}
+        for row in ws_sum.iter_rows(min_row=2, values_only=True):
+            uid_s = _row_str(row, h_map, "Unique ID")
+            sid_s = _row_str(row, h_map, "Study ID")
+            if not uid_s and not sid_s:
+                continue
+            rec = _get_record(uid_s, sid_s)
+            if rec is None:
+                continue
+            rows_processed += 1
+            if uid_s:
+                rec["unique_id"] = uid_s
+            assessor = _row_str(row, h_map, "Assessor")
+            if assessor:
+                rec["assessor"] = assessor
+            reference = _row_str(row, h_map, "Reference")
+            if reference:
+                rec["reference"] = reference
+            just = _row_str(row, h_map, "Overall Justification")
+            if just:
+                rec["overall_justification"] = just
+
+            early_raw = _row_val(row, h_map, "Early Terminated")
+            if early_raw is not None:
+                rec["early_terminated"] = _is_truthy_verified(early_raw)
+            early_chk = _row_str(row, h_map, "Early Stop Check")
+            if early_chk:
+                rec["early_termination_check"] = early_chk
+
+            dom_col_map = (
+                ("D1_post_publication", "D1 Post-Pub"),
+                ("D2_conduct_governance", "D2 Conduct/Gov"),
+                ("D3_text_figures", "D3 Text/Figures"),
+                ("D4_results", "D4 Results"),
+            )
+            valid_dom_judgements = {
+                "No concerns",
+                "Some concerns",
+                "Serious concerns",
+                "Not assessed (early termination)",
+            }
+            doms = rec.setdefault("domains", {})
+            for dom_k, col_k in dom_col_map:
+                d_raw = _row_str(row, h_map, col_k)
+                if d_raw in valid_dom_judgements:
+                    d_dict = doms.setdefault(
+                        dom_k,
+                        {
+                            "domain": dom_k,
+                            "domain_title": INSPECT_SR_DOMAIN_TITLES.get(dom_k, dom_k),
+                            "judgement": d_raw,
+                            "checks": [],
+                        },
+                    )
+                    d_dict["judgement"] = d_raw
+
+            ov_raw = _row_str(row, h_map, "Overall Judgement")
+            leg_raw = _row_str(row, h_map, "Legacy Status")
+            ov_norm = judgement_norm_map.get(ov_raw.lower()) or judgement_norm_map.get(leg_raw.lower())
+            if ov_norm:
+                prev_ov = str(rec.get("overall_judgement") or "")
+                rec["overall_judgement"] = ov_norm
+                st, ex_p, ex_s = status_from_judgement[ov_norm]
+                rec["status"] = st
+                rec["exclude_in_primary_sensitivity"] = ex_p
+                rec["exclude_in_sensitivity_analysis"] = ex_s
+                rec["judgement_confirmed_by_reviewer"] = True
+                if prev_ov and prev_ov != ov_norm:
+                    rec["human_override"] = ov_norm
+
+            hv_raw = _row_val(row, h_map, "Human Verified")
+            if hv_raw is not None:
+                rec["human_verified"] = _is_truthy_verified(hv_raw)
+            updated += 1
+
+    if "Check_Matrix_21" in wb.sheetnames:
+        valid_dom_judgements_chk = {
+            "No concerns",
+            "Some concerns",
+            "Serious concerns",
+            "Not assessed (early termination)",
+        }
+        ws_chk = wb["Check_Matrix_21"]
+        hdr = next(ws_chk.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        h_map = {str(h).strip(): idx for idx, h in enumerate(hdr) if h is not None}
+        for row in ws_chk.iter_rows(min_row=2, values_only=True):
+            uid_s = _row_str(row, h_map, "Unique ID")
+            sid_s = _row_str(row, h_map, "Study ID")
+            dom_s = _row_str(row, h_map, "Domain")
+            cid_s = _row_str(row, h_map, "Check ID")
+            if not (sid_s or uid_s) or not dom_s or not cid_s:
+                continue
+            rec = _get_record(uid_s, sid_s)
+            if rec is None:
+                continue
+            rows_processed += 1
+            doms = rec.setdefault("domains", {})
+            d_dict = doms.setdefault(
+                dom_s,
+                {
+                    "domain": dom_s,
+                    "domain_title": _row_str(row, h_map, "Domain Title") or INSPECT_SR_DOMAIN_TITLES.get(dom_s, dom_s),
+                    "judgement": "Some concerns",
+                    "checks": [],
+                },
+            )
+            dj_raw = _row_str(row, h_map, "Domain Judgement")
+            if dj_raw in valid_dom_judgements_chk and "Summary" not in wb.sheetnames:
+                d_dict["judgement"] = dj_raw
+
+            checks = d_dict.setdefault("checks", [])
+            target_chk = next((c for c in checks if isinstance(c, dict) and str(c.get("check_id")) == cid_s), None)
+            if target_chk is None:
+                target_chk = {
+                    "check_id": cid_s,
+                    "domain": dom_s,
+                    "question": _row_str(row, h_map, "Official Question"),
+                    "response": "Unclear",
+                    "reviewer_comments": "",
+                    "verbatim_quote": "",
+                    "page": None,
+                }
+                checks.append(target_chk)
+
+            resp_s = _row_str(row, h_map, "Response")
+            if resp_s in {"Yes", "No", "Unclear", "Not applicable", "Not assessed (early termination)"}:
+                target_chk["response"] = resp_s
+            comm_s = _row_str(row, h_map, "Reviewer Comments")
+            if comm_s:
+                target_chk["reviewer_comments"] = comm_s
+            quote_s = _row_str(row, h_map, "Verbatim Quote")
+            if quote_s:
+                target_chk["verbatim_quote"] = quote_s
+            pg_raw = _row_val(row, h_map, "Page")
+            if pg_raw is not None and str(pg_raw).strip():
+                try:
+                    target_chk["page"] = int(float(str(pg_raw).strip()))
+                except (TypeError, ValueError):
+                    pass
+
+            if "Summary" not in wb.sheetnames:
+                hv_chk = _row_val(row, h_map, "Human Verified")
+                if hv_chk is not None:
+                    rec["human_verified"] = _is_truthy_verified(hv_chk)
+            updated += 1
+
+    if "PostPub_Recheck_Log" in wb.sheetnames:
+        ws_rec = wb["PostPub_Recheck_Log"]
+        hdr = next(ws_rec.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        h_map = {str(h).strip(): idx for idx, h in enumerate(hdr) if h is not None}
+        for row in ws_rec.iter_rows(min_row=2, values_only=True):
+            uid_s = _row_str(row, h_map, "Unique ID")
+            sid_s = _row_str(row, h_map, "Study ID")
+            if not uid_s and not sid_s:
+                continue
+            rec = _get_record(uid_s, sid_s)
+            if rec is None:
+                continue
+            ret_s = _row_str(row, h_map, "Retraction Status")
+            if ret_s:
+                rec["retraction_status"] = ret_s
+            reg_s = _row_str(row, h_map, "Registration Timing")
+            if reg_s:
+                rec["registration_timing"] = reg_s
+            lg = rec.setdefault("recheck_log", {})
+            for field_k, col_k in (
+                ("initial_check_date", "Initial Check Date"),
+                ("presubmission_recheck_1_1_date", "Pre-Sub 1.1 Recheck"),
+                ("presubmission_recheck_1_2_date", "Pre-Sub 1.2 Recheck"),
+                ("post_meta_analysis_recheck_4_7_date", "Post-MA 4.7 Recheck"),
+                ("recheck_notes", "Recheck Notes"),
+            ):
+                val_s = _row_str(row, h_map, col_k)
+                if val_s:
+                    lg[field_k] = val_s
+
+    if "Author_IPD_Log" in wb.sheetnames:
+        ws_ipd = wb["Author_IPD_Log"]
+        hdr = next(ws_ipd.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        h_map = {str(h).strip(): idx for idx, h in enumerate(hdr) if h is not None}
+        for row in ws_ipd.iter_rows(min_row=2, values_only=True):
+            uid_s = _row_str(row, h_map, "Unique ID")
+            sid_s = _row_str(row, h_map, "Study ID")
+            if not uid_s and not sid_s:
+                continue
+            rec = _get_record(uid_s, sid_s)
+            if rec is None:
+                continue
+            corr = rec.setdefault("correspondence", {})
+            ac_raw = _row_val(row, h_map, "Authors Contacted")
+            if ac_raw is not None:
+                corr["authors_contacted"] = _is_truthy_verified(ac_raw)
+            c_date = _row_str(row, h_map, "Contact Date")
+            if c_date:
+                corr["contact_date"] = c_date
+            a_resp = _row_str(row, h_map, "Author Response Summary")
+            if a_resp:
+                corr["author_response_summary"] = a_resp
+            ipd_req = _row_val(row, h_map, "IPD Requested")
+            if ipd_req is not None:
+                corr["ipd_requested"] = _is_truthy_verified(ipd_req)
+            ipd_rec = _row_val(row, h_map, "IPD Received")
+            if ipd_rec is not None:
+                corr["ipd_received"] = _is_truthy_verified(ipd_rec)
+            j_stat = _row_str(row, h_map, "Cochrane Journal Report Status")
+            if j_stat in {"not_needed", "planned", "drafted", "submitted"}:
+                corr["cochrane_journal_report_status"] = j_stat
+            j_date = _row_str(row, h_map, "Journal Report Date")
+            if j_date:
+                corr["journal_report_date"] = j_date
+
+    typed_results = [InspectSRStudyResult.model_validate(r) for r in records_list]
+    unverified_cnt = sum(1 for r in typed_results if not r.human_verified)
+    issues: list[str] = []
+    if require_human_verified and unverified_cnt > 0:
+        issues.append(f"{wb_path.name}: {unverified_cnt} INSPECT-SR study assessment(s) unverified.")
+
+    summary_counts = {
+        "PASS": sum(1 for r in typed_results if r.status == "PASS"),
+        "CONCERN": sum(1 for r in typed_results if r.status == "CONCERN"),
+        "QUARANTINE": sum(1 for r in typed_results if r.status == "QUARANTINE"),
+    }
+    judgements = [resolve_inspect_sr_judgement(r) for r in typed_results]
+    v112_counts = {
+        "No concerns": sum(1 for j in judgements if j == "No concerns"),
+        "Some concerns": sum(1 for j in judgements if j == "Some concerns"),
+        "Serious concerns": sum(1 for j in judgements if j == "Serious concerns"),
+    }
+    payload["schema_version"] = "2.0"
+    payload["tool"] = "inspect_sr"
+    payload["version"] = "1.1.2"
+    payload["locked"] = not issues
+    payload["study_count"] = len(typed_results)
+    payload["summary_counts"] = summary_counts
+    payload["v1_1_2_summary_counts"] = v112_counts
+    payload["sensitivity_partitions"] = {
+        "strict_primary": partition_inspect_sr_studies(typed_results, mode="strict_primary").model_dump(mode="json"),
+        "inclusive_primary": partition_inspect_sr_studies(typed_results, mode="inclusive_primary").model_dump(mode="json"),
+    }
+    payload["results"] = [r.model_dump(mode="json") for r in typed_results]
+    meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return SyncReport(
+        files_synced=[wb_path.name],
+        rows_processed=rows_processed,
+        rows_updated=updated,
+        downstream_ready=not issues,
+        blocking_issues=issues,
+    )
+
+
+def sync_grade_xlsx(
+    xlsx_path: Path | str,
+    *,
+    meta_dir: Path | str,
+    require_human_verified: bool = False,
+) -> SyncReport:
+    """Two-way sync from edited ``GRADE_Summary_of_Findings.xlsx`` back to ``meta/grade_evidence_profile.json``."""
+    import re
+    import openpyxl
+
+    wb_path = Path(xlsx_path)
+    if not wb_path.is_file():
+        raise FileNotFoundError(f"GRADE workbook not found: {wb_path}")
+
+    m_dir = Path(meta_dir)
+    m_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = m_dir / "grade_evidence_profile.json"
+
+    payload: dict[str, Any] = (
+        json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        if meta_path.is_file()
+        else {"schema_version": "2.0", "tool": "grade", "profiles": []}
+    )
+    profiles_list: list[dict[str, Any]] = [
+        p for p in (payload.get("profiles") or []) if isinstance(p, dict) and p.get("outcome")
+    ]
+    by_outcome: dict[str, dict[str, Any]] = {
+        str(p["outcome"]).strip().lower(): p for p in profiles_list
+    }
+
+    certainty_meta = {
+        "High": ("⊕⊕⊕⊕", "A", 4),
+        "Moderate": ("⊕⊕⊕◯", "B", 3),
+        "Low": ("⊕⊕◯◯", "C", 2),
+        "Very Low": ("⊕◯◯◯", "D", 1),
+    }
+
+    def _parse_grade_certainty_label(raw: Any) -> Optional[str]:
+        if raw is None:
+            return None
+        cleaned = (
+            re.sub(r"\([^)]*\)", "", str(raw))
+            .replace("⊕", "")
+            .replace("◯", "")
+            .strip()
+            .lower()
+        )
+        return {
+            "high": "High",
+            "moderate": "Moderate",
+            "low": "Low",
+            "very low": "Very Low",
+        }.get(cleaned)
+
+    wb = openpyxl.load_workbook(wb_path, data_only=True)
+    rows_processed = 0
+    updated = 0
+
+    if "Evidence_Profile" in wb.sheetnames:
+        ws_ep = wb["Evidence_Profile"]
+        hdr = next(ws_ep.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        h_map = {str(h).strip(): idx for idx, h in enumerate(hdr) if h is not None}
+        out_idx = h_map.get("Outcome")
+        cert_idx = h_map.get("Certainty (GRADE)")
+        hv_idx = h_map.get("Human Verified")
+        expl_idx = h_map.get("Explanations")
+
+        if out_idx is not None:
+            for row in ws_ep.iter_rows(min_row=2, values_only=True):
+                raw_out = row[out_idx] if out_idx < len(row) else None
+                out_name = "" if raw_out is None else str(raw_out).strip()
+                if not out_name:
+                    continue
+                rows_processed += 1
+                key = out_name.lower()
+                prof = by_outcome.get(key)
+                if prof is None:
+                    prof = {"outcome": out_name, "certainty": "Low", "final_score": 2}
+                    profiles_list.append(prof)
+                    by_outcome[key] = prof
+
+                raw_cert = row[cert_idx] if (cert_idx is not None and cert_idx < len(row)) else None
+                parsed_cert = _parse_grade_certainty_label(raw_cert)
+                hv_raw = row[hv_idx] if (hv_idx is not None and hv_idx < len(row)) else None
+                hv_flag = _is_truthy_verified(hv_raw)
+
+                if parsed_cert:
+                    if parsed_cert != prof.get("certainty"):
+                        prof["human_override"] = parsed_cert
+                        hv_flag = True
+                    sym, ltr, sc = certainty_meta[parsed_cert]
+                    prof["certainty"] = parsed_cert
+                    prof["certainty_symbol"] = sym
+                    prof["certainty_letter"] = ltr
+                    prof["final_score"] = sc
+
+                if hv_raw is not None or parsed_cert:
+                    prof["human_verified"] = bool(hv_flag)
+
+                if expl_idx is not None and expl_idx < len(row) and row[expl_idx] is not None:
+                    expl_txt = str(row[expl_idx]).strip()
+                    if expl_txt:
+                        prof["sof_footnote"] = expl_txt
+                updated += 1
+
+    elif "Summary_of_Findings" in wb.sheetnames:
+        ws_sof = wb["Summary_of_Findings"]
+        h_map = {}
+        start_row = 2
+        for r_idx, row in enumerate(ws_sof.iter_rows(values_only=True), start=1):
+            vals = [str(c).strip() if c is not None else "" for c in row]
+            if "Outcomes" in vals and "Certainty of the evidence (GRADE)" in vals:
+                h_map = {v: i for i, v in enumerate(vals) if v}
+                start_row = r_idx + 1
+                break
+        out_idx = h_map.get("Outcomes")
+        cert_idx = h_map.get("Certainty of the evidence (GRADE)")
+        if out_idx is not None:
+            for row in ws_sof.iter_rows(min_row=start_row, values_only=True):
+                raw_out = row[out_idx] if out_idx < len(row) else None
+                out_str = "" if raw_out is None else str(raw_out).strip()
+                if not out_str or out_str.upper() == "EXPLANATIONS":
+                    break
+                if out_str.startswith("—") or out_str.startswith("*Assumed"):
+                    continue
+                prof = by_outcome.get(out_str.lower())
+                if prof is None:
+                    base_out = re.sub(r"\s*\[[^\]]*\]\s*$", "", out_str).strip()
+                    base_out = re.sub(r"\s*\([^)]*\)\s*$", "", base_out).strip()
+                    prof = by_outcome.get(base_out.lower())
+                if prof is None:
+                    continue
+                rows_processed += 1
+                raw_cert = row[cert_idx] if (cert_idx is not None and cert_idx < len(row)) else None
+                parsed_cert = _parse_grade_certainty_label(raw_cert)
+                if parsed_cert:
+                    if parsed_cert != prof.get("certainty"):
+                        prof["human_override"] = parsed_cert
+                        prof["human_verified"] = True
+                    sym, ltr, sc = certainty_meta[parsed_cert]
+                    prof["certainty"] = parsed_cert
+                    prof["certainty_symbol"] = sym
+                    prof["certainty_letter"] = ltr
+                    prof["final_score"] = sc
+                updated += 1
+
+    unverified = [str(p.get("outcome") or "?") for p in profiles_list if not p.get("human_verified")]
+    issues: list[str] = []
+    if require_human_verified and unverified:
+        issues.append(f"{wb_path.name}: unverified GRADE outcome(s): {', '.join(unverified)}.")
+
+    payload["schema_version"] = "2.0"
+    payload["tool"] = "grade"
+    payload["profiles"] = profiles_list
+    payload["outcome_count"] = len(profiles_list)
+    payload["locked"] = not issues
+    meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return SyncReport(
+        files_synced=[wb_path.name],
+        rows_processed=rows_processed,
         rows_updated=updated,
         downstream_ready=not issues,
         blocking_issues=issues,

@@ -254,8 +254,8 @@ def build_parser() -> argparse.ArgumentParser:
     top_sync.add_argument("--meta-dir", default=None, help="Directory for locked Stage 1-3 meta/*.json files.")
     top_sync.add_argument("--audit-dir", default=None, help="Path to audit_exports directory.")
     top_sync.add_argument("--csv", default=None, help="Single audit CSV file to sync.")
-    top_sync.add_argument("--xlsx", default=None, help="Edited RoB 2 / ROBINS-I .xlsx workbook to two-way sync back into meta/*.json.")
-    top_sync.add_argument("--tool", default="rob2", choices=["rob2", "robins-i", "robins_i"], help="Appraisal tool for --xlsx sync (default rob2).")
+    top_sync.add_argument("--xlsx", default=None, help="Edited RoB 2 / ROBINS-I / INSPECT-SR / GRADE .xlsx workbook to two-way sync back into meta/*.json.")
+    top_sync.add_argument("--tool", default="rob2", choices=["rob2", "robins-i", "robins_i", "inspect-sr", "inspect_sr", "grade"], help="Appraisal/GRADE tool for --xlsx sync (default rob2).")
     top_sync.add_argument("--strict-verified", action="store_true", help="Require human_verified=1 and exit 1 if downstream is blocked.")
 
     # Stage 1: Template-driven extraction over SHA-256 cached Docling IMRaD chunks
@@ -355,10 +355,10 @@ def build_parser() -> argparse.ArgumentParser:
     drift_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
     drift_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
 
-    # Phase 5B: RoB 2 / ROBINS-I V2 Workbook, Word Appendix, XLSM Importer & Dual-Reviewer Comparison
-    exp_app = sub.add_parser("export-appraisal", help="Export RoB 2 / ROBINS-I V2 .xlsx workbook, .docx appendix, and traffic-light + weighted summary figures.")
-    exp_app.add_argument("--project-dir", required=True, help="Project directory containing meta/rob2_results.json or meta/robins_i_results.json.")
-    exp_app.add_argument("--tool", required=True, choices=["rob2", "robins-i", "robins_i"], help="Appraisal tool outputs to export.")
+    # Phase 5B & 5C: RoB 2 / ROBINS-I V2 / INSPECT-SR Workbook, Word Appendix, XLSM Importer & Dual-Reviewer Comparison
+    exp_app = sub.add_parser("export-appraisal", help="Export RoB 2 / ROBINS-I V2 / INSPECT-SR .xlsx workbook, .docx appendix, and figures.")
+    exp_app.add_argument("--project-dir", required=True, help="Project directory containing meta/*.json appraisal results.")
+    exp_app.add_argument("--tool", required=True, choices=["rob2", "robins-i", "robins_i", "inspect-sr", "inspect_sr"], help="Appraisal tool outputs to export.")
     exp_app.add_argument("--out-dir", default=None, help="Optional output directory for .xlsx and .docx (defaults to <project_dir>/outputs).")
     exp_app.add_argument("--conflicts-json", default=None, help="Optional comparison report JSON to embed as a Conflicts sheet.")
 
@@ -367,11 +367,26 @@ def build_parser() -> argparse.ArgumentParser:
     imp_xlsm.add_argument("--project-dir", required=True, help="Project directory for meta/rob2_results.json and audit_exports/rob2_review.csv.")
     imp_xlsm.add_argument("--sheet", default="Results", help="Source worksheet name (default Results).")
 
-    cmp_app = sub.add_parser("compare-appraisal", help="Compare two independent reviewer RoB 2 or ROBINS-I V2 result files and flag conflicts.")
+    cmp_app = sub.add_parser("compare-appraisal", help="Compare two independent reviewer appraisal/GRADE result files, compute weighted kappa, and flag #FF9696 conflicts.")
     cmp_app.add_argument("--r1", required=True, help="Reviewer 1 results (.json or RoB 2 .xlsm/.xlsx).")
     cmp_app.add_argument("--r2", required=True, help="Reviewer 2 results (.json or RoB 2 .xlsm/.xlsx).")
-    cmp_app.add_argument("--tool", required=True, choices=["rob2", "robins-i", "robins_i"], help="Appraisal tool schema.")
+    cmp_app.add_argument("--tool", required=True, choices=["rob2", "robins-i", "robins_i", "inspect-sr", "inspect_sr", "grade"], help="Appraisal/GRADE tool schema.")
     cmp_app.add_argument("--out-dir", required=True, help="Output directory for <tool>_conflicts.csv/.json and highlighted .xlsx.")
+    cmp_app.add_argument("--adjudicate-json", default=None, help="Optional JSON list of Reviewer 3 consensus resolutions to emit <tool>_consensus.json.")
+
+    # Phase 5C: GRADE SoF Exporter & Unified Pre-Finalization Gate
+    exp_grade = sub.add_parser("export-grade", help="Export GRADE Summary of Findings (.xlsx, .docx, iSoF .html) and 300-DPI plots.")
+    exp_grade.add_argument("--project-dir", required=True, help="Project directory containing meta/grade_evidence_profile.json.")
+    exp_grade.add_argument("--out-dir", default=None, help="Optional output directory (defaults to <project_dir>/outputs).")
+    exp_grade.add_argument("--format", default="preferred", choices=["preferred", "classic"], help="Cochrane Fig 14.1.b preferred or Fig 14.1.a classic SoF layout.")
+    exp_grade.add_argument("--conflicts-json", default=None, help="Optional GRADE comparison JSON for Conflicts tab.")
+    exp_grade.add_argument("--pico-json", default=None, help="Optional GRADEPicoHeader JSON path.")
+
+    pre_gate = sub.add_parser("prefinalize-gate", help="Verify INSPECT-SR 1.1/1.2/4.7 re-checks, MECIR C74/C75 GRADE rules, <=7 SoF cap, and zero unresolved conflicts.")
+    pre_gate.add_argument("--project-dir", required=True, help="Project directory containing meta/*.json.")
+    pre_gate.add_argument("--strict-verified", action="store_true", help="Require human_verified=True across INSPECT-SR & GRADE.")
+    pre_gate.add_argument("--meta-analysis-pending", action="store_true", help="Skip Check 4.7 post-meta-analysis re-check requirement if pooling has not run yet.")
+    pre_gate.add_argument("--conflicts-json", action="append", default=[], help="Comparison report JSON path to check for unresolved conflicts (repeatable).")
 
     return parser
 
@@ -1153,6 +1168,7 @@ def _run_check_drift(args: argparse.Namespace) -> int:
 
 def _run_export_appraisal(args: argparse.Namespace) -> int:
     from meddraft_ai.appraisal.common import AppraisalComparisonReport
+    from meddraft_ai.appraisal.inspect_sr import InspectSRStudyResult
     from meddraft_ai.appraisal.plots import export_appraisal_figures
     from meddraft_ai.appraisal.rob2 import RoB2Result
     from meddraft_ai.appraisal.robins_i import RobinsIResult
@@ -1163,16 +1179,25 @@ def _run_export_appraisal(args: argparse.Namespace) -> int:
 
     try:
         proj = Path(args.project_dir)
-        tool_norm = "rob2" if args.tool == "rob2" else "robins_i"
-        meta_path = proj / "meta" / ("rob2_results.json" if tool_norm == "rob2" else "robins_i_results.json")
+        tool_norm = (args.tool or "rob2").strip().lower().replace("-", "_")
+        meta_filename_map = {
+            "rob2": "rob2_results.json",
+            "robins_i": "robins_i_results.json",
+            "inspect_sr": "inspect_sr_results.json",
+        }
+        meta_filename = meta_filename_map.get(tool_norm, "robins_i_results.json")
+        meta_path = proj / "meta" / meta_filename
         if not meta_path.is_file():
             raise FileNotFoundError(f"Appraisal meta JSON not found: {meta_path}")
         raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
         raw_results = raw_meta.get("results") or []
-        results = [
-            RoB2Result.model_validate(r) if tool_norm == "rob2" else RobinsIResult.model_validate(r)
-            for r in raw_results
-        ]
+        model_cls_map = {
+            "rob2": RoB2Result,
+            "robins_i": RobinsIResult,
+            "inspect_sr": InspectSRStudyResult,
+        }
+        model_cls = model_cls_map.get(tool_norm, RobinsIResult)
+        results = [model_cls.model_validate(r) for r in raw_results]
 
         out_dir = Path(args.out_dir) if args.out_dir else (proj / "outputs")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1261,15 +1286,22 @@ def _load_comparable_inputs(path: Path, tool_norm: str) -> list[Any]:
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if isinstance(raw, list):
         return raw
-    return list(raw.get("results") or [])
+    if tool_norm == "grade" and isinstance(raw, dict) and "profiles" in raw:
+        return list(raw.get("profiles") or [])
+    return list(raw.get("results") or raw.get("profiles") or [])
 
 
 def _run_compare_appraisal(args: argparse.Namespace) -> int:
-    from meddraft_ai.appraisal.common import compare_appraisal_reviewers
+    from meddraft_ai.appraisal.common import (
+        adjudicate_appraisal_conflicts,
+        compare_appraisal_reviewers,
+    )
     from meddraft_ai.export.appraisal_exporters import export_appraisal_workbook
+    from meddraft_ai.export.grade_exporters import export_grade_workbook
+    from meddraft_ai.synthesis.grade_engine import GRADEOutcomeProfile
 
     try:
-        tool_norm = "rob2" if args.tool == "rob2" else "robins_i"
+        tool_norm = (args.tool or "rob2").strip().lower().replace("-", "_")
         r1 = _load_comparable_inputs(Path(args.r1), tool_norm)
         r2 = _load_comparable_inputs(Path(args.r2), tool_norm)
         out_dir = Path(args.out_dir)
@@ -1278,37 +1310,157 @@ def _run_compare_appraisal(args: argparse.Namespace) -> int:
         report = compare_appraisal_reviewers(
             r1,
             r2,
-            tool=tool_norm,
+            tool=tool_norm,  # type: ignore[arg-type]
             out_csv=csv_out,
         )
+
+        consensus_out: Path | None = None
+        if getattr(args, "adjudicate_json", None):
+            adj_raw = json.loads(Path(args.adjudicate_json).read_text(encoding="utf-8-sig"))
+            resolutions = adj_raw if isinstance(adj_raw, list) else list(adj_raw.get("resolutions") or [])
+            consensus_out = out_dir / f"{tool_norm}_consensus.json"
+            report = adjudicate_appraisal_conflicts(
+                report,
+                resolutions,
+                out_consensus_json=consensus_out,
+                out_audit_csv=csv_out,
+            )
+
         json_out = out_dir / f"{tool_norm}_conflicts.json"
         json_out.write_text(
             json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        xlsx_out = export_appraisal_workbook(
-            r1,
-            tool=tool_norm,  # type: ignore[arg-type]
-            out_path=out_dir / f"{tool_norm}_conflicts_review.xlsx",
-            conflicts_report=report,
+        if tool_norm == "grade":
+            typed_profs = [
+                p if isinstance(p, GRADEOutcomeProfile) else GRADEOutcomeProfile.model_validate(p)
+                for p in r1
+            ]
+            xlsx_out = export_grade_workbook(
+                typed_profs,
+                out_dir / "grade_conflicts_review.xlsx",
+                conflicts_report=report,
+            )
+        else:
+            xlsx_out = export_appraisal_workbook(
+                r1,
+                tool=tool_norm,  # type: ignore[arg-type]
+                out_path=out_dir / f"{tool_norm}_conflicts_review.xlsx",
+                conflicts_report=report,
+            )
+
+        payload: dict[str, Any] = {
+            "success": True,
+            "tool": tool_norm,
+            "matched_records": report.matched_records,
+            "conflict_count": report.conflict_count,
+            "unresolved_conflict_count": report.unresolved_conflict_count,
+            "exact_agreement_pct": report.exact_agreement_pct,
+            "weighted_kappa": report.weighted_kappa,
+            "csv_path": str(csv_out),
+            "json_path": str(json_out),
+            "xlsx_path": str(xlsx_out),
+            "only_in_r1": report.only_in_r1,
+            "only_in_r2": report.only_in_r2,
+        }
+        if consensus_out is not None:
+            payload["consensus_json_path"] = str(consensus_out)
+        print(json.dumps(payload, indent=2))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_export_grade(args: argparse.Namespace) -> int:
+    from meddraft_ai.appraisal.common import AppraisalComparisonReport
+    from meddraft_ai.export.grade_exporters import (
+        export_grade_docx,
+        export_grade_isof_html,
+        export_grade_workbook,
+    )
+    from meddraft_ai.synthesis.grade_engine import GRADEOutcomeProfile, GRADEPicoHeader
+    from meddraft_ai.synthesis.grade_plots import export_grade_figures
+
+    try:
+        proj = Path(args.project_dir)
+        meta_path = proj / "meta" / "grade_evidence_profile.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"GRADE meta JSON not found: {meta_path}")
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        raw_profs = raw_meta.get("profiles") or raw_meta.get("results") or []
+        profiles = [GRADEOutcomeProfile.model_validate(p) for p in raw_profs]
+
+        pico = None
+        if getattr(args, "pico_json", None):
+            p_raw = json.loads(Path(args.pico_json).read_text(encoding="utf-8-sig"))
+            pico = GRADEPicoHeader.model_validate(p_raw)
+
+        conflicts_rep = None
+        if getattr(args, "conflicts_json", None):
+            c_raw = json.loads(Path(args.conflicts_json).read_text(encoding="utf-8-sig"))
+            conflicts_rep = AppraisalComparisonReport.model_validate(c_raw)
+
+        out_dir = Path(args.out_dir) if args.out_dir else (proj / "outputs")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        figures_dir = proj / "outputs" / "figures"
+
+        xlsx_path = export_grade_workbook(
+            profiles,
+            out_dir / "GRADE_Summary_of_Findings.xlsx",
+            pico=pico,
+            format_style=args.format,
+            conflicts_report=conflicts_rep,
         )
+        docx_path = export_grade_docx(
+            profiles,
+            out_dir / "GRADE_Summary_of_Findings.docx",
+            pico=pico,
+            format_style=args.format,
+        )
+        html_path = export_grade_isof_html(
+            profiles,
+            out_dir / "GRADE_iSoF.html",
+            pico=pico,
+        )
+        fig_paths = export_grade_figures(profiles, figures_dir=figures_dir)
+
         print(
             json.dumps(
                 {
                     "success": True,
-                    "tool": tool_norm,
-                    "matched_records": report.matched_records,
-                    "conflict_count": report.conflict_count,
-                    "csv_path": str(csv_out),
-                    "json_path": str(json_out),
-                    "xlsx_path": str(xlsx_out),
-                    "only_in_r1": report.only_in_r1,
-                    "only_in_r2": report.only_in_r2,
+                    "count": len(profiles),
+                    "format": args.format,
+                    "xlsx_path": str(xlsx_path),
+                    "docx_path": str(docx_path),
+                    "html_path": str(html_path),
+                    "figures": {k: str(v) for k, v in fig_paths.items()},
                 },
                 indent=2,
             )
         )
         return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_prefinalize_gate(args: argparse.Namespace) -> int:
+    from meddraft_ai.synthesis.grade_engine import check_prefinalization_pipeline_gate
+
+    try:
+        conflicts_list: list[Any] = []
+        for cpath in getattr(args, "conflicts_json", None) or []:
+            conflicts_list.append(json.loads(Path(cpath).read_text(encoding="utf-8-sig")))
+
+        gate = check_prefinalization_pipeline_gate(
+            args.project_dir,
+            meta_analysis_completed=not bool(getattr(args, "meta_analysis_pending", False)),
+            require_human_verified=bool(getattr(args, "strict_verified", False)),
+            conflicts_reports=conflicts_list,
+        )
+        print(json.dumps({"success": gate["passed"], **gate}, indent=2))
+        return 0 if gate["passed"] else 1
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
         return 1
@@ -1364,6 +1516,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_import_rob2_xlsm(args)
     if args.command == "compare-appraisal":
         return _run_compare_appraisal(args)
+    if args.command == "export-grade":
+        return _run_export_grade(args)
+    if args.command == "prefinalize-gate":
+        return _run_prefinalize_gate(args)
 
     if args.command != "refs":
         print(
@@ -1374,7 +1530,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "'extract-template', 'appraise', 'cca', 'grade', 'init-project', "
                         "'lint-causal', 'verify-fidelity', 'export-bib', 'viva-check', "
                         "'audit-integrity', 'check-drift', 'export-appraisal', "
-                        "'import-rob2-xlsm', or 'compare-appraisal'."
+                        "'import-rob2-xlsm', 'compare-appraisal', 'export-grade', "
+                        "or 'prefinalize-gate'."
                     )
                 },
                 indent=2,

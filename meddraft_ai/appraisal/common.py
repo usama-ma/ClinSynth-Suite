@@ -24,6 +24,14 @@ RoB2Answer = Literal["Y", "PY", "PN", "N", "NI", "NA"]
 RobinsIV2Answer = Literal["Y", "PY", "PN", "N", "NI", "NA", "WN", "SN", "WY", "SY"]
 BinaryCheckAnswer = Literal["YES", "NO", "UNCLEAR", "NA"]
 AmstarAnswer = Literal["YES", "PARTIAL_YES", "NO", "NA"]
+InspectSRCheckAnswer = Literal[
+    "Yes",
+    "No",
+    "Unclear",
+    "Not applicable",
+    "Not assessed (early termination)",
+]
+InspectSRJudgement = Literal["No concerns", "Some concerns", "Serious concerns"]
 
 CONFLICT_HIGHLIGHT_HEX = "FF9696"
 
@@ -374,6 +382,10 @@ class AppraisalComparisonReport(BaseModel):
     tool: str
     matched_records: int = 0
     conflict_count: int = 0
+    unresolved_conflict_count: int = 0
+    exact_agreement_pct: Optional[float] = None
+    weighted_kappa: Optional[float] = None
+    kappa_scale: list[str] = Field(default_factory=list)
     only_in_r1: list[str] = Field(default_factory=list)
     only_in_r2: list[str] = Field(default_factory=list)
     conflicts: list[AppraisalConflictItem] = Field(default_factory=list)
@@ -388,15 +400,150 @@ def _as_dict_record(obj: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported appraisal record type: {type(obj).__name__}")
 
 
+def compute_weighted_cohens_kappa(
+    ratings_1: Sequence[str],
+    ratings_2: Sequence[str],
+    categories: Sequence[str],
+    *,
+    weights: Literal["linear", "quadratic", "unweighted"] = "linear",
+) -> dict[str, Any]:
+    """Compute exact agreement % and Cohen's kappa (linear/quadratic weighted or unweighted)."""
+    if len(ratings_1) != len(ratings_2):
+        raise ValueError("ratings_1 and ratings_2 must have identical length.")
+
+    cat_norm = {str(c).strip().lower(): str(c) for c in categories if str(c).strip()}
+    cat_list = list(dict.fromkeys(cat_norm.values()))
+    idx_map = {c: i for i, c in enumerate(cat_list)}
+
+    pairs: list[tuple[int, int]] = []
+    for r1, r2 in zip(ratings_1, ratings_2):
+        c1 = cat_norm.get(str(r1 or "").strip().lower())
+        c2 = cat_norm.get(str(r2 or "").strip().lower())
+        if c1 is not None and c2 is not None:
+            pairs.append((idx_map[c1], idx_map[c2]))
+
+    n = len(pairs)
+    k = len(cat_list)
+    if n == 0 or k == 0:
+        return {
+            "n": 0,
+            "exact_agreement_pct": 0.0,
+            "kappa": None,
+            "weighted_kappa": None,
+            "weighting": weights,
+        }
+
+    exact_matches = sum(1 for i, j in pairs if i == j)
+    exact_pct = round(100.0 * exact_matches / n, 2)
+
+    obs = [[0.0] * k for _ in range(k)]
+    p1 = [0.0] * k
+    p2 = [0.0] * k
+    for i, j in pairs:
+        obs[i][j] += 1.0 / n
+        p1[i] += 1.0 / n
+        p2[j] += 1.0 / n
+
+    denom_k = max(1, k - 1)
+    po_dis = 0.0
+    pe_dis = 0.0
+    po_unw_dis = 0.0
+    pe_unw_dis = 0.0
+
+    for i in range(k):
+        for j in range(k):
+            e_ij = p1[i] * p2[j]
+            if i != j:
+                po_unw_dis += obs[i][j]
+                pe_unw_dis += e_ij
+            if weights == "unweighted":
+                v_ij = 0.0 if i == j else 1.0
+            elif weights == "quadratic":
+                v_ij = ((i - j) / denom_k) ** 2
+            else:
+                v_ij = abs(i - j) / denom_k
+            po_dis += v_ij * obs[i][j]
+            pe_dis += v_ij * e_ij
+
+    unw_kappa = 1.0 if (pe_unw_dis == 0.0 and po_unw_dis == 0.0) else (0.0 if pe_unw_dis == 0.0 else 1.0 - po_unw_dis / pe_unw_dis)
+    w_kappa = 1.0 if (pe_dis == 0.0 and po_dis == 0.0) else (0.0 if pe_dis == 0.0 else 1.0 - po_dis / pe_dis)
+
+    return {
+        "n": n,
+        "exact_agreement_pct": exact_pct,
+        "kappa": round(float(unw_kappa), 4),
+        "weighted_kappa": round(float(w_kappa), 4),
+        "weighting": weights,
+    }
+
+
+def _normalize_rating_for_tool(tool: str, value: str) -> str:
+    tl = (tool or "").strip().lower().replace("-", "_")
+    vl = (value or "").strip().lower()
+    if not vl:
+        return ""
+    if tl == "rob2":
+        if vl == "low":
+            return "Low"
+        if vl == "some concerns":
+            return "Some concerns"
+        if vl == "high":
+            return "High"
+    elif tl == "robins_i":
+        if vl == "low" or vl.startswith("low risk of bias"):
+            return "Low"
+        if vl == "moderate":
+            return "Moderate"
+        if vl == "serious":
+            return "Serious"
+        if vl == "critical" or vl.startswith("skipped") or vl.startswith("not assessed"):
+            return "Critical"
+    elif tl == "inspect_sr":
+        if vl in {"no concerns", "pass"}:
+            return "No concerns"
+        if vl in {"some concerns", "concern"}:
+            return "Some concerns"
+        if vl in {"serious concerns", "quarantine"}:
+            return "Serious concerns"
+    elif tl == "grade":
+        if vl == "high":
+            return "High"
+        if vl == "moderate":
+            return "Moderate"
+        if vl == "low":
+            return "Low"
+        if vl == "very low":
+            return "Very Low"
+    return value.strip()
+
+
+def _kappa_categories_for_tool(tool: str) -> list[str]:
+    tl = (tool or "").strip().lower().replace("-", "_")
+    if tl == "rob2":
+        return ["Low", "Some concerns", "High"]
+    if tl == "robins_i":
+        return ["Low", "Moderate", "Serious", "Critical"]
+    if tl == "inspect_sr":
+        return ["No concerns", "Some concerns", "Serious concerns"]
+    if tl == "grade":
+        return ["Very Low", "Low", "Moderate", "High"]
+    return []
+
+
 def _extract_comparable_record(raw: dict[str, Any]) -> dict[str, Any]:
-    study_id = str(raw.get("study_id") or "").strip()
     outcome = str(raw.get("outcome") or "Primary Outcome").strip()
-    uid = str(raw.get("unique_id") or "").strip() or f"{study_id}::{outcome}"
+    study_id = str(raw.get("study_id") or outcome or "").strip()
+    uid = str(raw.get("unique_id") or "").strip() or (
+        outcome if "downgrades" in raw and not raw.get("study_id") else f"{study_id}::{outcome}"
+    )
 
     overall = str(
-        raw.get("assessor_overall")
+        raw.get("human_override")
+        or raw.get("assessor_overall")
         or raw.get("overall_judgement")
         or raw.get("overall_rating")
+        or raw.get("certainty")
+        or raw.get("status")
         or ""
     ).strip()
 
@@ -412,6 +559,7 @@ def _extract_comparable_record(raw: dict[str, Any]) -> dict[str, Any]:
             continue
         eff = (
             dom_val.get("assessor_judgement")
+            or dom_val.get("judgement")
             or dom_val.get("rating")
             or dom_val.get("algorithm_judgement")
             or ""
@@ -420,6 +568,19 @@ def _extract_comparable_record(raw: dict[str, Any]) -> dict[str, Any]:
         for sa in dom_val.get("signaling_answers") or []:
             if isinstance(sa, dict) and sa.get("question_id"):
                 answers[str(sa["question_id"]).strip()] = str(sa.get("answer") or "").strip().upper()
+        for chk in dom_val.get("checks") or []:
+            if isinstance(chk, dict) and chk.get("check_id"):
+                answers[str(chk["check_id"]).strip()] = str(chk.get("response") or "").strip()
+
+    # GRADE outcome profiles (downgrades + upgrades dictionaries)
+    for bucket_key in ("downgrades", "upgrades"):
+        bucket = raw.get(bucket_key)
+        if isinstance(bucket, dict):
+            for dk, dval in bucket.items():
+                if isinstance(dval, dict):
+                    adj = dval.get("adjustment", 0)
+                    lbl = str(dval.get("rating") or "").strip()
+                    domain_ratings[str(dk)] = f"{lbl} ({adj:+d})" if lbl else str(adj)
 
     return {
         "unique_id": uid,
@@ -441,9 +602,10 @@ def compare_appraisal_reviewers(
 ) -> AppraisalComparisonReport:
     """Compare two independent reviewer assessments by case-insensitive ``unique_id``.
 
-    Detects every domain judgement, overall rating, and signalling-question disagreement
-    (paralleling ``ROB2_IRPG_beta_v9.xlsm`` ``Module14.Double_Check``). Optionally writes
-    ``audit_exports/<tool>_conflicts.csv`` for consensus resolution.
+    Detects every domain judgement, overall rating, and signalling-question / check
+    disagreement (supporting RoB 2, ROBINS-I V2, INSPECT-SR v1.1.2, and GRADE), computes
+    exact agreement % + weighted Cohen's kappa on overall ordinal scales, and optionally
+    writes ``audit_exports/<tool>_conflicts.csv``.
     """
     r1_map: dict[str, dict[str, Any]] = {}
     for obj in reviewer_1:
@@ -460,6 +622,8 @@ def compare_appraisal_reviewers(
 
     conflicts: list[AppraisalConflictItem] = []
     matched = 0
+    matched_r1_overall: list[str] = []
+    matched_r2_overall: list[str] = []
 
     for norm_id, rec1 in r1_map.items():
         rec2 = r2_map.get(norm_id)
@@ -469,6 +633,12 @@ def compare_appraisal_reviewers(
         uid = rec1["unique_id"]
         sid = rec1["study_id"] or rec2["study_id"]
         outcome = rec1["outcome"] or rec2["outcome"]
+
+        norm_ov1 = _normalize_rating_for_tool(tool, rec1["overall_rating"])
+        norm_ov2 = _normalize_rating_for_tool(tool, rec2["overall_rating"])
+        if norm_ov1 and norm_ov2:
+            matched_r1_overall.append(norm_ov1)
+            matched_r2_overall.append(norm_ov2)
 
         all_doms = list(dict.fromkeys([*rec1["domain_ratings"].keys(), *rec2["domain_ratings"].keys()]))
         for dom in all_doms:
@@ -520,6 +690,13 @@ def compare_appraisal_reviewers(
                     )
                 )
 
+    scale = _kappa_categories_for_tool(tool)
+    kappa_stats = (
+        compute_weighted_cohens_kappa(matched_r1_overall, matched_r2_overall, scale, weights="linear")
+        if scale and matched_r1_overall
+        else {"exact_agreement_pct": None, "weighted_kappa": None}
+    )
+
     saved_csv: Optional[str] = None
     if out_csv is not None:
         out_p = Path(out_csv)
@@ -535,8 +712,90 @@ def compare_appraisal_reviewers(
         tool=tool,
         matched_records=matched,
         conflict_count=len(conflicts),
+        unresolved_conflict_count=len(conflicts),
+        exact_agreement_pct=kappa_stats.get("exact_agreement_pct"),
+        weighted_kappa=kappa_stats.get("weighted_kappa"),
+        kappa_scale=scale,
         only_in_r1=only_r1,
         only_in_r2=only_r2,
         conflicts=conflicts,
         csv_path=saved_csv,
     )
+
+
+def adjudicate_appraisal_conflicts(
+    report: AppraisalComparisonReport,
+    resolutions: Sequence[dict[str, Any]],
+    *,
+    adjudicator: str = "Reviewer 3",
+    out_consensus_json: Optional[Path | str] = None,
+    out_audit_csv: Optional[Path | str] = None,
+) -> AppraisalComparisonReport:
+    """Resolve dual-reviewer conflicts with consensus adjudication and write locked audit files."""
+    by_exact: dict[tuple[str, str, str], dict[str, Any]] = {}
+    by_study_field: dict[tuple[str, str], dict[str, Any]] = {}
+    for res in resolutions:
+        if not isinstance(res, dict):
+            continue
+        uid_k = str(res.get("unique_id") or "").strip().lower()
+        sid_k = str(res.get("study_id") or "").strip().lower()
+        ftype = str(res.get("field_type") or "").strip().lower()
+        fname = str(res.get("field_name") or "").strip().lower()
+        if uid_k and fname:
+            by_exact[(uid_k, ftype, fname)] = res
+        if sid_k and fname:
+            by_study_field[(sid_k, fname)] = res
+
+    updated_conflicts: list[AppraisalConflictItem] = []
+    for item in report.conflicts:
+        uid_k = item.unique_id.strip().lower()
+        sid_k = item.study_id.strip().lower()
+        ftype = item.field_type.strip().lower()
+        fname = item.field_name.strip().lower()
+        match = (
+            by_exact.get((uid_k, ftype, fname))
+            or by_exact.get((uid_k, "", fname))
+            or by_study_field.get((sid_k, fname))
+        )
+        if match and str(match.get("consensus_value") or "").strip():
+            updated_conflicts.append(
+                item.model_copy(
+                    update={
+                        "consensus_value": str(match["consensus_value"]).strip(),
+                        "resolved_by": str(match.get("resolved_by") or adjudicator).strip(),
+                        "resolution_notes": str(match.get("resolution_notes") or "").strip(),
+                    }
+                )
+            )
+        else:
+            updated_conflicts.append(item)
+
+    unresolved = sum(1 for c in updated_conflicts if not c.consensus_value.strip())
+    updated_report = report.model_copy(
+        update={
+            "conflicts": updated_conflicts,
+            "unresolved_conflict_count": unresolved,
+        }
+    )
+
+    if out_audit_csv is not None:
+        csv_p = Path(out_audit_csv)
+        csv_p.parent.mkdir(parents=True, exist_ok=True)
+        with csv_p.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(APPRAISAL_CONFLICT_COLUMNS))
+            writer.writeheader()
+            for item in updated_conflicts:
+                writer.writerow(item.model_dump(mode="json"))
+        updated_report = updated_report.model_copy(update={"csv_path": str(csv_p)})
+
+    if out_consensus_json is not None:
+        json_p = Path(out_consensus_json)
+        json_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": "1.0",
+            "locked": unresolved == 0,
+            **updated_report.model_dump(mode="json"),
+        }
+        json_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return updated_report

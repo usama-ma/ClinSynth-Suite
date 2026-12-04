@@ -36,6 +36,8 @@ from meddraft_ai.core.llm_client import LLMClient
 from meddraft_ai.extraction.parse_cache import CachedPDFParse, DoclingParseCache, resolve_cache_db_path
 from meddraft_ai.search.clinicaltrials import get_study as fetch_ctg_study
 from .common import (
+    InspectSRCheckAnswer,
+    InspectSRJudgement,
     SignalingAnswer,
     SignalingBatchResponse,
     aquery_structured_compat,
@@ -50,6 +52,65 @@ from .common import (
 
 TrustworthinessStatus = Literal["PASS", "CONCERN", "QUARANTINE"]
 FlagSeverity = Literal["LOW", "MODERATE", "HIGH", "CRITICAL"]
+InspectSRDomainJudgement = Literal[
+    "No concerns",
+    "Some concerns",
+    "Serious concerns",
+    "Not assessed (early termination)",
+]
+
+RAISE_NON_ACCUSATORY_NOTE = (
+    "INSPECT-SR assessments evaluate study trustworthiness for evidence synthesis inclusion "
+    "(Wilkinson et al., BMJ 2026;394:e100611; v1.1.2) and do not constitute findings or "
+    "accusations of research misconduct or intent."
+)
+
+INSPECT_SR_DOMAINS: tuple[str, ...] = (
+    "D1_post_publication",
+    "D2_conduct_governance",
+    "D3_text_figures",
+    "D4_results",
+)
+
+INSPECT_SR_DOMAIN_TITLES: dict[str, str] = {
+    "D1_post_publication": "Domain 1: Inspecting post-publication notices",
+    "D2_conduct_governance": "Domain 2: Inspecting conduct, governance, and transparency",
+    "D3_text_figures": "Domain 3: Inspecting text and figures",
+    "D4_results": "Domain 4: Inspecting results in the study",
+}
+
+INSPECT_SR_CHECKS_21: tuple[tuple[str, str, str], ...] = (
+    # Domain 1: Post-publication notices (3 checks)
+    ("1.1", "D1_post_publication", "1.1. Does the study have an associated retraction (or withdrawal/removal without replacement)?"),
+    ("1.2", "D1_post_publication", "1.2. Does the study have an associated expression of concern, editor note, or relevant post-publication notice/PubPeer correspondence?"),
+    ("1.3", "D1_post_publication", "1.3. Do other studies by the research team highlight causes for trustworthiness concern (retractions, EoCs, post-publication notices)?"),
+    # Domain 2: Conduct, governance, and transparency (5 checks)
+    ("2.1", "D2_conduct_governance", "2.1. Are there concerns relating to ethical approval (panel/board, reference number, approval date, or reused approval number)?"),
+    ("2.2", "D2_conduct_governance", "2.2. Are there concerns relating to the timing (record history v1 vs recruitment start) or absence of study registration?"),
+    ("2.3", "D2_conduct_governance", "2.3. Are there important non-RoB inconsistencies between publication and early registration/protocol documents?"),
+    ("2.4", "D2_conduct_governance", "2.4. Is participant recruitment (cohort size vs incidence, catchment, dates, follow-up vs submission, CONSORT flow) implausible?"),
+    ("2.5", "D2_conduct_governance", "2.5. Are reported methods (staffing, sites, clinical visits, equipment) implausible given stated resources and funding?"),
+    # Domain 3: Text and figures (2 checks)
+    ("3.1", "D3_text_figures", "3.1. Are there concerns relating to duplicated text/tables, incompatible study text, or tortured phrases?"),
+    ("3.2", "D3_text_figures", "3.2. Is there evidence of manipulation or improper duplication of figures or plot panels?"),
+    # Domain 4: Results in the study (11 checks)
+    ("4.1", "D4_results", "4.1. Are there unexplained discrepancies between reported data and participant eligibility criteria?"),
+    ("4.2", "D4_results", "4.2. Are participant group allocation numbers implausible given the reported randomization/allocation method?"),
+    ("4.3", "D4_results", "4.3. Are any baseline data implausible (identical arms, repeating digits, clinical anomalies; separating SE/SD mixups)?"),
+    ("4.4", "D4_results", "4.4. Are there discrepancies between results reported in figures, tables, abstract, and main text?"),
+    ("4.5", "D4_results", "4.5. Are the numbers of participants lost to follow-up implausible given trial duration and context?"),
+    ("4.6", "D4_results", "4.6. Are there unexplained inconsistencies in participant counts across baseline, CONSORT, sample-size calculation, and results?"),
+    ("4.7", "D4_results", "4.7. Are outcome data or estimated treatment effects implausible (duplication across trials or extreme meta-analytic divergence)?"),
+    ("4.8", "D4_results", "4.8. Are the means and variances/SDs of integer-valued measures or integer percentages impossible (GRIM / GRIMMER)?"),
+    ("4.9", "D4_results", "4.9. Are there statistical errors (rounding-aware continuous t-test consistency or categorical test checks)?"),
+    ("4.10", "D4_results", "4.10. Are any other mathematical contradictions implied by the data (subgroup vs overall, scale bounds, or impossible count relations)?"),
+    ("4.11", "D4_results", "4.11. Are there unexplained inconsistencies in methods or results across multiple publications describing the same trial?"),
+)
+
+_ACCUSATORY_PATTERNS = re.compile(
+    r"\b(fraud(?:ulent)?|scientific misconduct|deliberately falsified|fabricated by intent|guilty of misconduct)\b",
+    re.IGNORECASE,
+)
 
 
 class InspectIntegrityFlag(BaseModel):
@@ -60,6 +121,63 @@ class InspectIntegrityFlag(BaseModel):
     severity: FlagSeverity
     message: str
     evidence: str = ""
+
+
+class InspectSRCheckRecord(BaseModel):
+    """Single INSPECT-SR v1.1.2 check response within one of the 4 domains."""
+
+    check_id: str
+    domain: str = ""
+    question: str = ""
+    response: InspectSRCheckAnswer = "Unclear"
+    reviewer_comments: str = ""
+    verbatim_quote: str = ""
+    page: Optional[int] = None
+    forensic_evidence: dict[str, Any] = Field(default_factory=dict)
+    retracted_and_replaced: bool = False
+
+
+class InspectSRDomainAssessment(BaseModel):
+    """Domain-level INSPECT-SR v1.1.2 judgement and check responses."""
+
+    domain: str
+    domain_title: str = ""
+    judgement: InspectSRDomainJudgement = "Some concerns"
+    rationale: str = ""
+    checks: list[InspectSRCheckRecord] = Field(default_factory=list)
+
+
+class InspectSRRecheckLog(BaseModel):
+    """Mandatory re-check log per INSPECT-SR v1.1.2 (Checks 1.1, 1.2 pre-submission; Check 4.7 post-meta-analysis)."""
+
+    initial_check_date: str = ""
+    presubmission_recheck_1_1_date: str = ""
+    presubmission_recheck_1_2_date: str = ""
+    post_meta_analysis_recheck_4_7_date: str = ""
+    recheck_notes: str = ""
+
+
+class InspectSRCorrespondenceRecord(BaseModel):
+    """Tracking author communication, IPD requests, and Cochrane journal-reporting template status."""
+
+    authors_contacted: bool = False
+    contact_date: str = ""
+    author_response_summary: str = ""
+    ipd_requested: bool = False
+    ipd_received: bool = False
+    cochrane_journal_report_status: Literal["not_needed", "planned", "drafted", "submitted"] = "not_needed"
+    journal_report_date: str = ""
+
+
+class InspectSRSensitivityPartition(BaseModel):
+    """Upstream study routing into primary synthesis vs sensitivity analyses and excluded studies."""
+
+    mode: Literal["strict_primary", "inclusive_primary"] = "strict_primary"
+    primary_analysis_ids: list[str] = Field(default_factory=list)
+    sensitivity_analysis_ids: list[str] = Field(default_factory=list)
+    excluded_serious_ids: list[str] = Field(default_factory=list)
+    some_concerns_ids: list[str] = Field(default_factory=list)
+    no_concerns_ids: list[str] = Field(default_factory=list)
 
 
 class InspectSRStudyInput(BaseModel):
@@ -75,7 +193,7 @@ class InspectSRStudyInput(BaseModel):
 
 
 class InspectSRStudyResult(BaseModel):
-    """Complete INSPECT-SR output for one study."""
+    """Complete INSPECT-SR output for one study (legacy Phase 3 + official v1.1.2 parity)."""
 
     study_id: str
     status: TrustworthinessStatus
@@ -88,6 +206,341 @@ class InspectSRStudyResult(BaseModel):
     api_metadata: dict[str, Any] = Field(default_factory=dict)
     human_verified: bool = False
     human_override: str = ""
+    # Official INSPECT-SR v1.1.2 (2026) extensions
+    unique_id: str = ""
+    assessor: str = ""
+    reference: str = ""
+    version: str = "1.1.2"
+    overall_judgement: Optional[InspectSRJudgement] = None
+    judgement_confirmed_by_reviewer: bool = False
+    overall_justification: str = ""
+    alternative_explanations_ruled_out: bool = False
+    early_terminated: bool = False
+    early_termination_check: str = ""
+    early_termination_reason: str = ""
+    domains: dict[str, InspectSRDomainAssessment] = Field(default_factory=dict)
+    recheck_log: InspectSRRecheckLog = Field(default_factory=InspectSRRecheckLog)
+    correspondence: InspectSRCorrespondenceRecord = Field(default_factory=InspectSRCorrespondenceRecord)
+    forensic_audit: dict[str, Any] = Field(default_factory=dict)
+    raise_compliance_note: str = RAISE_NON_ACCUSATORY_NOTE
+
+
+_JUDGEMENT_TO_STATUS: dict[InspectSRJudgement, tuple[TrustworthinessStatus, bool, bool]] = {
+    "No concerns": ("PASS", False, False),
+    "Some concerns": ("CONCERN", False, True),
+    "Serious concerns": ("QUARANTINE", True, True),
+}
+
+_STATUS_TO_JUDGEMENT: dict[str, InspectSRJudgement] = {
+    "PASS": "No concerns",
+    "CONCERN": "Some concerns",
+    "QUARANTINE": "Serious concerns",
+}
+
+_SEVERITY_RANK: dict[str, int] = {
+    "No concerns": 0,
+    "Some concerns": 1,
+    "Serious concerns": 2,
+}
+
+
+def resolve_inspect_sr_judgement(res: InspectSRStudyResult) -> InspectSRJudgement:
+    """Resolve effective v1.1.2 overall judgement from explicit v1.1.2 or legacy status."""
+    ov = str(res.human_override or "").strip()
+    if ov in _JUDGEMENT_TO_STATUS:
+        return ov  # type: ignore[return-value]
+    if ov.upper() in _STATUS_TO_JUDGEMENT:
+        return _STATUS_TO_JUDGEMENT[ov.upper()]
+    if res.overall_judgement in _JUDGEMENT_TO_STATUS:
+        return res.overall_judgement
+    return _STATUS_TO_JUDGEMENT.get(str(res.status).upper(), "Some concerns")
+
+
+def _validate_neutral_language(text: str) -> str:
+    clean = (text or "").strip()
+    if _ACCUSATORY_PATTERNS.search(clean):
+        raise ValueError(
+            "RAISE compliance violation: INSPECT-SR assessments must use neutral trustworthiness "
+            "wording and must not frame concerns as accusations of misconduct or fraud."
+        )
+    return clean
+
+
+def build_inspect_sr_assessment(
+    study_id: str,
+    check_responses: Sequence[InspectSRCheckRecord] = (),
+    *,
+    unique_id: str = "",
+    assessor: str = "",
+    reference: str = "",
+    domain_judgements: Optional[dict[str, InspectSRJudgement]] = None,
+    domain_rationales: Optional[dict[str, str]] = None,
+    overall_judgement: Optional[InspectSRJudgement] = None,
+    overall_justification: str = "",
+    alternative_explanations_ruled_out: bool = False,
+    early_terminate_on_check: Optional[str] = None,
+    early_termination_reason: str = "",
+    recheck_log: Optional[InspectSRRecheckLog] = None,
+    correspondence: Optional[InspectSRCorrespondenceRecord] = None,
+    forensic_audit: Optional[dict[str, Any]] = None,
+    reviewer_confirmed: bool = True,
+    require_comments: bool = False,
+    registration_timing: str = "not_checked",
+    retraction_status: str = "clear",
+    flags: Sequence[InspectIntegrityFlag] = (),
+    human_verified: bool = False,
+) -> InspectSRStudyResult:
+    """Assemble an official INSPECT-SR v1.1.2 study assessment enforcing non-algorithmic
+    reviewer judgement, RAISE compliance, early termination, severity floors, and v1.1 escalation.
+    """
+    uid = (unique_id or "").strip() or f"{study_id}__inspect_sr"
+    provided_by_id: dict[str, InspectSRCheckRecord] = {
+        str(c.check_id).strip(): c for c in check_responses if str(c.check_id).strip()
+    }
+    dom_judgements = dict(domain_judgements or {})
+    dom_rats = dict(domain_rationales or {})
+
+    for rtext in [overall_justification, early_termination_reason, *dom_rats.values()]:
+        _validate_neutral_language(rtext)
+    for chk in provided_by_id.values():
+        _validate_neutral_language(chk.reviewer_comments)
+        if require_comments and not chk.reviewer_comments.strip():
+            raise ValueError(f"Check {chk.check_id} requires non-empty reviewer_comments.")
+
+    check_order = [cid for cid, _d, _q in INSPECT_SR_CHECKS_21]
+    stop_cid = str(early_terminate_on_check or "").strip()
+    early_stop_idx: Optional[int] = None
+
+    if stop_cid:
+        stop_rec = provided_by_id.get(stop_cid)
+        if stop_cid == "1.1" and stop_rec is not None and stop_rec.retracted_and_replaced:
+            raise ValueError(
+                "Check 1.1 indicates retraction with a replacement version; assess the replacement "
+                "version rather than early-terminating on the retracted record."
+            )
+        if stop_cid not in check_order:
+            raise ValueError(f"Unknown INSPECT-SR check ID for early termination: {stop_cid!r}")
+        early_stop_idx = check_order.index(stop_cid)
+        if not reviewer_confirmed:
+            raise ValueError("Early termination requires explicit reviewer confirmation.")
+
+    dom_by_checks: dict[str, list[InspectSRCheckRecord]] = {d: [] for d in INSPECT_SR_DOMAINS}
+    stop_domain: Optional[str] = None
+    if early_stop_idx is not None:
+        stop_domain = INSPECT_SR_CHECKS_21[early_stop_idx][1]
+
+    for idx, (cid, dom, qtext) in enumerate(INSPECT_SR_CHECKS_21):
+        orig = provided_by_id.get(cid)
+        if early_stop_idx is not None and idx > early_stop_idx:
+            rec = InspectSRCheckRecord(
+                check_id=cid,
+                domain=dom,
+                question=qtext,
+                response="Not assessed (early termination)",
+                reviewer_comments=orig.reviewer_comments if orig else f"Not assessed due to early termination at check {stop_cid}.",
+            )
+        elif orig is not None:
+            rec = orig.model_copy(update={"domain": dom, "question": orig.question or qtext})
+        else:
+            rec = InspectSRCheckRecord(check_id=cid, domain=dom, question=qtext, response="Unclear")
+        dom_by_checks[dom].append(rec)
+
+    domains: dict[str, InspectSRDomainAssessment] = {}
+    stop_dom_idx = INSPECT_SR_DOMAINS.index(stop_domain) if stop_domain in INSPECT_SR_DOMAINS else None
+
+    for d_idx, dom in enumerate(INSPECT_SR_DOMAINS):
+        if stop_dom_idx is not None and d_idx > stop_dom_idx:
+            domains[dom] = InspectSRDomainAssessment(
+                domain=dom,
+                domain_title=INSPECT_SR_DOMAIN_TITLES[dom],
+                judgement="Not assessed (early termination)",
+                rationale=f"Domain not assessed due to Serious concerns early termination at check {stop_cid}.",
+                checks=dom_by_checks[dom],
+            )
+            continue
+
+        if stop_dom_idx is not None and d_idx == stop_dom_idx:
+            d_judg: InspectSRDomainJudgement = dom_judgements.get(dom, "Serious concerns")
+            if d_judg != "Serious concerns":
+                raise ValueError(
+                    f"Early termination at check {stop_cid} in {dom} requires domain judgement 'Serious concerns'."
+                )
+        else:
+            if dom not in dom_judgements or not reviewer_confirmed:
+                raise ValueError(
+                    f"INSPECT-SR judgements are non-algorithmic: explicit reviewer domain judgement "
+                    f"required for {dom} (never auto-computed solely from check counts)."
+                )
+            d_judg = dom_judgements[dom]
+
+        domains[dom] = InspectSRDomainAssessment(
+            domain=dom,
+            domain_title=INSPECT_SR_DOMAIN_TITLES[dom],
+            judgement=d_judg,
+            rationale=dom_rats.get(dom, ""),
+            checks=dom_by_checks[dom],
+        )
+
+    assessed_ranks = [
+        _SEVERITY_RANK[d.judgement]
+        for d in domains.values()
+        if d.judgement in _SEVERITY_RANK
+    ]
+    max_dom_rank = max(assessed_ranks) if assessed_ranks else 1
+    some_concerns_domains = [k for k, d in domains.items() if d.judgement == "Some concerns"]
+
+    if early_stop_idx is not None:
+        eff_overall: InspectSRJudgement = overall_judgement or "Serious concerns"
+        if eff_overall != "Serious concerns":
+            raise ValueError("Early-terminated INSPECT-SR assessments must have overall_judgement='Serious concerns'.")
+        eff_just = (
+            overall_justification.strip()
+            or early_termination_reason.strip()
+            or f"Serious concerns established at Check {stop_cid}; assessment terminated early."
+        )
+    else:
+        if overall_judgement is None or not reviewer_confirmed:
+            raise ValueError(
+                "INSPECT-SR v1.1.2 requires explicit reviewer confirmation of overall_judgement "
+                "('No concerns' | 'Some concerns' | 'Serious concerns'); never derived purely algorithmically."
+            )
+        eff_overall = overall_judgement
+        ov_rank = _SEVERITY_RANK[eff_overall]
+
+        # Enforce severity floor unless exceptional justified override provided
+        if ov_rank < max_dom_rank and not overall_justification.strip():
+            raise ValueError(
+                f"Overall study judgement {eff_overall!r} is less severe than worst domain rating; "
+                "provide explicit overall_justification if overriding."
+            )
+
+        # Cumulative escalation (v1.1): multiple Some concerns -> Serious concerns requires justification + alternative explanations ruled out
+        if max_dom_rank == 1 and eff_overall == "Serious concerns":
+            if len(some_concerns_domains) < 2:
+                raise ValueError(
+                    "Escalating to 'Serious concerns' overall from domain-level 'Some concerns' requires "
+                    "multiple domains with 'Some concerns'."
+                )
+            if not overall_justification.strip():
+                raise ValueError(
+                    "Cumulative escalation from multiple 'Some concerns' domains to 'Serious concerns' "
+                    "requires a non-empty overall_justification."
+                )
+            if not alternative_explanations_ruled_out:
+                raise ValueError(
+                    "Cumulative escalation to 'Serious concerns' requires alternative_explanations_ruled_out=True "
+                    "(confirming benign explanations such as journal word limits were ruled out)."
+                )
+        eff_just = overall_justification.strip()
+
+    legacy_status, excl_prim, excl_sens = _JUDGEMENT_TO_STATUS[eff_overall]
+    ret_status = retraction_status
+    if stop_cid == "1.1" or (
+        provided_by_id.get("1.1") and provided_by_id["1.1"].response == "Yes" and not provided_by_id["1.1"].retracted_and_replaced
+    ):
+        ret_status = "retracted"
+
+    return InspectSRStudyResult(
+        unique_id=uid,
+        study_id=study_id,
+        assessor=assessor,
+        reference=reference,
+        status=legacy_status,
+        exclude_in_primary_sensitivity=excl_prim,
+        exclude_in_sensitivity_analysis=excl_sens,
+        registration_timing=registration_timing,
+        retraction_status=ret_status,
+        flags=list(flags),
+        human_verified=human_verified,
+        version="1.1.2",
+        overall_judgement=eff_overall,
+        judgement_confirmed_by_reviewer=bool(reviewer_confirmed),
+        overall_justification=eff_just,
+        alternative_explanations_ruled_out=alternative_explanations_ruled_out,
+        early_terminated=(early_stop_idx is not None),
+        early_termination_check=stop_cid,
+        early_termination_reason=early_termination_reason,
+        domains=domains,
+        recheck_log=recheck_log or InspectSRRecheckLog(),
+        correspondence=correspondence or InspectSRCorrespondenceRecord(),
+        forensic_audit=dict(forensic_audit or {}),
+        raise_compliance_note=RAISE_NON_ACCUSATORY_NOTE,
+    )
+
+
+def partition_inspect_sr_studies(
+    results: Sequence[InspectSRStudyResult],
+    *,
+    mode: Literal["strict_primary", "inclusive_primary"] = "strict_primary",
+) -> InspectSRSensitivityPartition:
+    """Partition assessed trials into primary analysis, sensitivity analysis, and Serious-concerns exclusions."""
+    no_ids: list[str] = []
+    some_ids: list[str] = []
+    serious_ids: list[str] = []
+
+    for res in results:
+        j = resolve_inspect_sr_judgement(res)
+        if j == "Serious concerns":
+            serious_ids.append(res.study_id)
+        elif j == "Some concerns":
+            some_ids.append(res.study_id)
+        else:
+            no_ids.append(res.study_id)
+
+    if mode == "strict_primary":
+        primary = list(no_ids)
+        sensitivity = [*no_ids, *some_ids]
+    else:
+        primary = [*no_ids, *some_ids]
+        sensitivity = list(no_ids)
+
+    return InspectSRSensitivityPartition(
+        mode=mode,
+        primary_analysis_ids=primary,
+        sensitivity_analysis_ids=sensitivity,
+        excluded_serious_ids=serious_ids,
+        some_concerns_ids=some_ids,
+        no_concerns_ids=no_ids,
+    )
+
+
+def check_inspect_sr_prefinalization_gate(
+    results: Sequence[InspectSRStudyResult],
+    *,
+    meta_analysis_completed: bool = True,
+    require_human_verified: bool = True,
+) -> dict[str, Any]:
+    """Verify mandatory pre-submission Check 1.1/1.2 and post-meta-analysis Check 4.7 re-checks."""
+    blocking: list[str] = []
+    warnings: list[str] = []
+
+    for res in results:
+        judg = resolve_inspect_sr_judgement(res)
+        if require_human_verified and not res.human_verified:
+            blocking.append(f"{res.study_id}: INSPECT-SR assessment not marked human_verified.")
+
+        log = res.recheck_log
+        if not log.presubmission_recheck_1_1_date.strip():
+            blocking.append(f"{res.study_id}: Missing pre-submission re-check date for Check 1.1 (retractions).")
+        if not log.presubmission_recheck_1_2_date.strip():
+            blocking.append(f"{res.study_id}: Missing pre-submission re-check date for Check 1.2 (EoCs / notices).")
+
+        if judg != "Serious concerns" and meta_analysis_completed and not log.post_meta_analysis_recheck_4_7_date.strip():
+            blocking.append(
+                f"{res.study_id}: Missing post-meta-analysis Check 4.7 re-check date for included trial."
+            )
+
+        if judg == "Serious concerns" and res.correspondence.cochrane_journal_report_status == "not_needed":
+            warnings.append(
+                f"{res.study_id}: Rated Serious concerns; verify whether Cochrane journal-reporting template is warranted."
+            )
+
+    return {
+        "passed": len(blocking) == 0,
+        "blocking_issues": blocking,
+        "warnings": warnings,
+        "study_count": len(results),
+    }
 
 
 INSPECT_GOVERNANCE_QUESTIONS: tuple[tuple[str, str], ...] = (
@@ -854,12 +1307,26 @@ def export_inspect_sr_outputs(
         "CONCERN": sum(1 for r in results if r.status == "CONCERN"),
         "QUARANTINE": sum(1 for r in results if r.status == "QUARANTINE"),
     }
+    judgements = [resolve_inspect_sr_judgement(r) for r in results]
+    v112_counts = {
+        "No concerns": sum(1 for j in judgements if j == "No concerns"),
+        "Some concerns": sum(1 for j in judgements if j == "Some concerns"),
+        "Serious concerns": sum(1 for j in judgements if j == "Serious concerns"),
+    }
+    strict_part = partition_inspect_sr_studies(results, mode="strict_primary").model_dump(mode="json")
+    incl_part = partition_inspect_sr_studies(results, mode="inclusive_primary").model_dump(mode="json")
     meta_payload = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "tool": "inspect_sr",
+        "version": "1.1.2",
         "locked": bool(locked),
         "study_count": len(results),
         "summary_counts": summary_counts,
+        "v1_1_2_summary_counts": v112_counts,
+        "sensitivity_partitions": {
+            "strict_primary": strict_part,
+            "inclusive_primary": incl_part,
+        },
         "results": [r.model_dump(mode="json") for r in results],
     }
     saved_meta = save_appraisal_meta(meta_payload, meta_path)
@@ -874,6 +1341,15 @@ def export_inspect_sr_outputs(
                 first_quote = ans.verbatim_quote
                 first_page = "" if ans.page is None else ans.page
                 break
+        if not first_quote and res.domains:
+            for d_obj in res.domains.values():
+                for chk in d_obj.checks:
+                    if chk.verbatim_quote or chk.reviewer_comments:
+                        first_quote = chk.verbatim_quote or chk.reviewer_comments
+                        first_page = "" if chk.page is None else chk.page
+                        break
+                if first_quote:
+                    break
         rows.append(
             {
                 "study_id": res.study_id,
@@ -883,6 +1359,7 @@ def export_inspect_sr_outputs(
                 "ai_rating": res.status,
                 "overall_rating": res.status,
                 "signaling_summary": (
+                    f"judgement={resolve_inspect_sr_judgement(res)}; "
                     f"reg={res.registration_timing}; retraction={res.retraction_status}; "
                     f"flags=[{flag_codes}]"
                 ),
@@ -890,7 +1367,7 @@ def export_inspect_sr_outputs(
                 "page": first_page,
                 "human_verified": "true" if res.human_verified else "false",
                 "human_override": res.human_override,
-                "reviewer_notes": "",
+                "reviewer_notes": res.overall_justification,
             }
         )
     saved_csv = export_appraisal_review_csv(rows, csv_path)
