@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
+from meddraft_ai.core.safe_ops import TriStateVerdict, normalize_scientific_text
 from meddraft_ai.core.sr_discussion import (
     _YEAR,
     _normalise_number,
@@ -24,7 +25,7 @@ from meddraft_ai.core.thesis_state import ThesisStateManager
 from meddraft_ai.synthesis.observational_stats import detect_reference_flips
 
 _UNIVERSAL_QUANTITY = re.compile(
-    r"(?<![\w.])[-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s?%?(?![\w]|\.\d)"
+    r"(?<![\w.])[-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s?%?(?![\w]|\.\d)"
 )
 _DOI_CLEAN_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
 _PMID_CLEAN_RE = re.compile(r"\bPMID[:\s]*\d+\b", re.IGNORECASE)
@@ -48,6 +49,8 @@ _IGNORED_FILENAMES = frozenset(
         "universal_fidelity_report.json",
         "quality_gate_report.json",
         "causal_lint_report.json",
+        "claim_lint_report.json",
+        "manuscript_integrity_report.json",
         "sr_discussion_audit.json",
         "sr_discussion_fidelity.json",
     }
@@ -69,9 +72,18 @@ class UniversalFidelityReport:
     def passed(self) -> bool:
         return not (self.unmatched_tokens or self.key_fact_violations or self.reference_flips)
 
+    @property
+    def verdict(self) -> TriStateVerdict:
+        if not self.passed:
+            return "FAIL"
+        if self.draft_token_count == 0 or self.source_token_count == 0:
+            return "VACUOUS"
+        return "PASS"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "study_type": self.study_type,
+            "verdict": self.verdict,
             "passed": self.passed,
             "sources_checked": list(self.sources_checked),
             "draft_token_count": self.draft_token_count,
@@ -83,10 +95,11 @@ class UniversalFidelityReport:
         }
 
     def to_markdown(self) -> str:
-        status = "PASS" if self.passed else "FAIL"
+        status = self.verdict
         lines = [
             f"# Universal Fidelity Report ({self.study_type}): {status}",
             "",
+            f"- Verdict: {self.verdict}",
             f"- Sources checked: {len(self.sources_checked)}",
             f"- Draft quantitative tokens: {self.draft_token_count}",
             f"- Locked source tokens: {self.source_token_count}",
@@ -123,7 +136,7 @@ def _scrub_identifiers(text: str) -> str:
     cleaned = _NCT_CLEAN_RE.sub(" ", cleaned)
     cleaned = _PANDOC_CITEKEY_RE.sub(" ", cleaned)
     cleaned = _INLINE_CITEKEY_RE.sub(" ", cleaned)
-    return cleaned
+    return normalize_scientific_text(cleaned)
 
 
 def _to_decimal(raw: str) -> Optional[Decimal]:
@@ -152,7 +165,7 @@ def _extract_quant_tokens(text: str) -> list[tuple[str, Decimal, int, int]]:
         if not norm or _YEAR.match(norm):
             continue
         digits = norm.lstrip("-")
-        if not ("." in norm or "%" in raw or len(digits) >= 3):
+        if not ("." in norm or "%" in raw or "e" in norm.lower() or len(digits) >= 3):
             continue
         dec = _to_decimal(norm)
         if dec is not None:
@@ -175,9 +188,10 @@ def _add_source_number(value: Any, target: set[Decimal], key_hint: str = "") -> 
         except InvalidOperation:
             return
     elif isinstance(value, str):
-        for _norm, dec, _s, _e in _extract_quant_tokens(value):
+        norm_str = _scrub_identifiers(value)
+        for _norm, dec, _s, _e in _extract_quant_tokens(norm_str):
             target.add(dec)
-        for nmatch in _SAMPLE_N_RE.finditer(value):
+        for nmatch in _SAMPLE_N_RE.finditer(norm_str):
             dec = _to_decimal(nmatch.group(1))
             if dec is not None:
                 target.add(dec)

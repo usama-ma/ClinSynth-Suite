@@ -189,6 +189,17 @@ def assert_prisma_balance(stats: dict[str, Any], *, strict: bool = False) -> Non
         )
 
 
+def evaluate_prisma_balance(stats: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
+    """Tri-state PRISMA balance evaluator returning ``PASS``, ``FAIL``, or ``VACUOUS``."""
+    if not stats or int(stats.get("identified_total", 0) or 0) == 0:
+        return {"verdict": "VACUOUS", "error": ""}
+    try:
+        assert_prisma_balance(stats, strict=strict)
+        return {"verdict": "PASS", "error": ""}
+    except PrismaBalanceError as exc:
+        return {"verdict": "FAIL", "error": str(exc)}
+
+
 def _write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:

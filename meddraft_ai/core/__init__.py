@@ -19,6 +19,14 @@ from .study_router import (
     normalize_study_type,
 )
 from .project_scaffold import scaffold_project
+from .safe_ops import (
+    TriStateVerdict,
+    normalize_scientific_text,
+    read_csv_safe,
+    require_columns,
+    safe_remove_reference,
+    sub_once,
+)
 from .thesis_state import (
     ThesisState,
     ThesisStateManager,
@@ -44,6 +52,12 @@ __all__ = [
     "normalize_section_name",
     "normalize_study_type",
     "scaffold_project",
+    "TriStateVerdict",
+    "normalize_scientific_text",
+    "read_csv_safe",
+    "require_columns",
+    "safe_remove_reference",
+    "sub_once",
     "ThesisState",
     "ThesisStateManager",
     "UniversityProfile",

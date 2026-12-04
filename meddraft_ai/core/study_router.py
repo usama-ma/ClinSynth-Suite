@@ -342,6 +342,7 @@ class StudySpec:
     pico: dict[str, Any] = field(default_factory=dict)
     pre_specified_confounders: list[str] = field(default_factory=list)
     co_interventions: list[str] = field(default_factory=list)
+    analysis_sets: dict[str, list[str]] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -369,8 +370,15 @@ class StudySpec:
             "pico",
             "pre_specified_confounders",
             "co_interventions",
+            "analysis_sets",
         }
         extra = {k: v for k, v in data.items() if k not in known_keys}
+        raw_sets = data.get("analysis_sets") or {}
+        analysis_sets = {
+            str(k): [str(item).strip() for item in (v or []) if str(item).strip()]
+            for k, v in raw_sets.items()
+            if isinstance(v, (list, tuple, set))
+        }
         return cls(
             study_type=str(raw_type),
             title=str(data.get("title") or ""),
@@ -393,6 +401,7 @@ class StudySpec:
                 for x in (data.get("co_interventions") or [])
                 if str(x).strip()
             ],
+            analysis_sets=analysis_sets,
             extra=extra,
         )
 

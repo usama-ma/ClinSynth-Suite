@@ -335,6 +335,24 @@ def build_parser() -> argparse.ArgumentParser:
     viva_parser.add_argument("--out", default=None, help="Optional output file path for viva dossier/report.")
     viva_parser.add_argument("--deterministic-only", action="store_true", help="Run deterministic dossier checks only without calling WRITING_MODEL.")
 
+    # Phase 5A: Manuscript structure, citation-placement, float-order, and claim-linter gate
+    int_parser = sub.add_parser("audit-integrity", help="Run tri-state manuscript structure, float-order, citation-placement, and claim-lint audit.")
+    int_parser.add_argument("--draft", required=True, help="Path to manuscript Markdown file.")
+    int_parser.add_argument("--project-dir", default=None, help="Optional project directory for audit_exports/.")
+    int_parser.add_argument("--allow-abstract-citations", action="store_true", help="Permit citations inside Abstract.")
+    int_parser.add_argument("--execution-id", default="", help="Verified run execution ID backing verification claims.")
+    int_parser.add_argument("--audit-dir", default=None, help="Optional audit_exports directory to write JSON/CSV reports.")
+    int_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
+    # Phase 5A: Cross-document numeric drift & analysis-set registry gate
+    drift_parser = sub.add_parser("check-drift", help="Detect numeric drift across manuscript/supplement/response/README and check analysis-set boundaries.")
+    drift_parser.add_argument("--file", action="append", default=[], metavar="LABEL=PATH", help="Document to compare in LABEL=PATH form (repeatable).")
+    drift_parser.add_argument("--ledger", default=None, help="Optional claim_ledger.json path.")
+    drift_parser.add_argument("--project-dir", default=None, help="Optional project directory for study_spec.json / meta/analysis_sets.json.")
+    drift_parser.add_argument("--analysis-sets", default=None, help="Optional JSON file declaring analysis_sets.")
+    drift_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    drift_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
     return parser
 
 
@@ -991,6 +1009,115 @@ def _run_viva_check(args: argparse.Namespace) -> int:
         return 1
 
 
+def _run_audit_integrity(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.claim_linter import lint_claims
+    from meddraft_ai.validation.manuscript_integrity import audit_manuscript_integrity
+
+    try:
+        draft_text = Path(args.draft).read_text(encoding="utf-8-sig")
+        audit_dir = args.audit_dir
+        if not audit_dir and args.project_dir:
+            audit_dir = str(Path(args.project_dir) / "audit_exports")
+
+        integrity = audit_manuscript_integrity(
+            draft_text,
+            allow_abstract_citations=args.allow_abstract_citations,
+        )
+        claims = lint_claims(
+            draft_text,
+            execution_id=args.execution_id,
+            audit_dir=audit_dir,
+        )
+        verdict = (
+            "FAIL"
+            if (integrity.verdict == "FAIL" or claims.verdict == "FAIL")
+            else ("VACUOUS" if integrity.verdict == "VACUOUS" and claims.verdict == "VACUOUS" else "PASS")
+        )
+        payload = {
+            "verdict": verdict,
+            "passed": verdict != "FAIL",
+            "manuscript_integrity": integrity.to_dict(),
+            "claim_lint": claims.to_dict(),
+        }
+        if audit_dir:
+            out = Path(audit_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "manuscript_integrity_report.json").write_text(
+                json.dumps(integrity.to_dict(), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(integrity.to_markdown() + "\n" + claims.to_markdown())
+        return 1 if verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_check_drift(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.claim_ledger import (
+        AnalysisSetRegistry,
+        ClaimLedger,
+        audit_analysis_sets,
+        audit_cross_document_drift,
+        load_analysis_sets,
+    )
+
+    try:
+        files: dict[str, str] = {}
+        for item in args.file or []:
+            if "=" in item:
+                label, fpath = item.split("=", 1)
+            else:
+                label, fpath = Path(item).stem, item
+            files[label.strip()] = Path(fpath.strip()).read_text(encoding="utf-8-sig")
+
+        ledger = ClaimLedger.load(args.ledger) if args.ledger else None
+        drift = audit_cross_document_drift(files, ledger=ledger)
+
+        analysis_report = None
+        registry = None
+        if args.analysis_sets:
+            raw_sets = json.loads(Path(args.analysis_sets).read_text(encoding="utf-8-sig"))
+            registry = AnalysisSetRegistry.from_mapping(raw_sets)
+        elif args.project_dir:
+            registry = load_analysis_sets(args.project_dir)
+
+        if registry is not None and registry.unanalyzed_items and files:
+            analysis_report = audit_analysis_sets(files, registry)
+
+        overall_fail = drift.verdict == "FAIL" or (analysis_report is not None and analysis_report.verdict == "FAIL")
+        overall_verdict = (
+            "FAIL"
+            if overall_fail
+            else (
+                "VACUOUS"
+                if drift.verdict == "VACUOUS" and (analysis_report is None or analysis_report.verdict == "VACUOUS")
+                else "PASS"
+            )
+        )
+        payload = {
+            "verdict": overall_verdict,
+            "passed": overall_verdict != "FAIL",
+            "drift": drift.to_dict(),
+            "analysis_sets": analysis_report.to_dict() if analysis_report else None,
+        }
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(drift.to_markdown())
+        return 1 if overall_verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
 def _configure_utf8_output() -> None:
     """Prevent UnicodeEncodeError on Windows consoles (image titles can contain emoji)."""
     for stream in (sys.stdout, sys.stderr):
@@ -1031,6 +1158,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_export_bib(args)
     if args.command == "viva-check":
         return _run_viva_check(args)
+    if args.command == "audit-integrity":
+        return _run_audit_integrity(args)
+    if args.command == "check-drift":
+        return _run_check_drift(args)
 
     if args.command != "refs":
         print(
@@ -1039,7 +1170,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "error": (
                         "Unknown command. Use 'refs', 'sr', 'screen', 'sync-overrides', "
                         "'extract-template', 'appraise', 'cca', 'grade', 'init-project', "
-                        "'lint-causal', 'verify-fidelity', 'export-bib', or 'viva-check'."
+                        "'lint-causal', 'verify-fidelity', 'export-bib', 'viva-check', "
+                        "'audit-integrity', or 'check-drift'."
                     )
                 },
                 indent=2,

@@ -41,6 +41,11 @@ from meddraft_ai.validation.causal_linter import (
     export_causal_lint_report,
     lint_causal_language,
 )
+from meddraft_ai.validation.claim_linter import (
+    export_claim_lint_report,
+    lint_claims,
+)
+from meddraft_ai.validation.manuscript_integrity import audit_manuscript_integrity
 from meddraft_ai.validation.reference_validator import validate_references
 from meddraft_ai.validation.universal_fidelity import (
     export_fidelity_report,
@@ -237,13 +242,43 @@ def run_post_draft_quality_gates(
         for doi in unverified_dois[:10]:
             console.print(f"    [red]• {doi}[/red]")
 
-    passed = bool(fidelity_passed and causal_passed and not unverified_dois)
+    claim_lint_report = lint_claims(draft_text, audit_dir=out_path)
+    if project_path and project_path.is_dir() and (project_path / "audit_exports").is_dir():
+        export_claim_lint_report(claim_lint_report, project_path / "audit_exports")
+    console.print(
+        f"  Claim/wording lint: {claim_lint_report.verdict} "
+        f"(violations={len(claim_lint_report.violations)})"
+    )
+
+    integrity_report = audit_manuscript_integrity(draft_text)
+    (out_path / "manuscript_integrity_report.json").write_text(
+        json.dumps(integrity_report.to_dict(), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    console.print(
+        f"  Manuscript integrity: {integrity_report.verdict} "
+        f"(findings={len(integrity_report.findings)}, vacuous={integrity_report.vacuous_checks})"
+    )
+
+    passed = bool(
+        fidelity_passed
+        and causal_passed
+        and not unverified_dois
+        and claim_lint_report.verdict != "FAIL"
+        and integrity_report.verdict != "FAIL"
+    )
     summary = {
         "phase": phase_label,
         "study_type": study_router.spec.study_type,
         "passed": passed,
         "fidelity_passed": fidelity_passed,
+        "fidelity_verdict": fidelity_report.verdict if fidelity_report else "VACUOUS",
         "causal_passed": causal_passed,
+        "causal_verdict": causal_report.verdict if causal_report else "VACUOUS",
+        "claim_lint_verdict": claim_lint_report.verdict,
+        "claim_lint_violations": len(claim_lint_report.violations),
+        "manuscript_integrity_verdict": integrity_report.verdict,
+        "manuscript_integrity_findings": len(integrity_report.findings),
         "verified_references_count": verified_count,
         "unverified_dois": unverified_dois,
         "unverified_dois_count": len(unverified_dois),

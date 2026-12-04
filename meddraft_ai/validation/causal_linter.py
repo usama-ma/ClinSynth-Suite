@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from meddraft_ai.core.safe_ops import TriStateVerdict
 from meddraft_ai.core.skill_registry import resolve_prompt_path
 
 _DISCLAIMER_RE = re.compile(
@@ -74,6 +75,8 @@ _BENIGN_IDIOM_RE = re.compile(
 _QUOTE_SPAN_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
 _REFERENCES_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?:References|Bibliography)\b", re.IGNORECASE)
 _HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+_H1_TITLE_RE = re.compile(r"^\s*#\s+(?!#)(.+?)\s*$")
+_META_TITLE_RE = re.compile(r"^\s*Title\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _BLOCKQUOTE_RE = re.compile(r"^\s*>")
 
 _CAUSAL_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
@@ -131,6 +134,18 @@ _CAUSAL_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
 )
 
+_TITLE_CAUSAL_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = _CAUSAL_RULES + (
+    (
+        "CAUSAL_TITLE",
+        re.compile(
+            r"\b(?:governs?|governed|governing|drives?|drove|driving|"
+            r"determines?|determined|determining|dictates?|dictated|dictating)\b",
+            re.IGNORECASE,
+        ),
+        "is associated with / correlates with",
+    ),
+)
+
 CAUSAL_CSV_COLUMNS: tuple[str, ...] = (
     "finding_id",
     "line_number",
@@ -173,9 +188,18 @@ class CausalLintReport:
     def passed(self) -> bool:
         return not any(v.severity == "error" for v in self.violations)
 
+    @property
+    def verdict(self) -> TriStateVerdict:
+        if not self.passed:
+            return "FAIL"
+        if self.total_sentences == 0 and self.skipped_safe_contexts == 0 and not self.violations:
+            return "VACUOUS"
+        return "PASS"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "study_type": self.study_type,
+            "verdict": self.verdict,
             "passed": self.passed,
             "total_sentences": self.total_sentences,
             "skipped_safe_contexts": self.skipped_safe_contexts,
@@ -248,8 +272,11 @@ def _mask_benign_idioms(text: str) -> str:
     return _BENIGN_IDIOM_RE.sub(lambda m: " " * len(m.group(0)), text)
 
 
-def _match_first_causal_rule(text: str) -> Optional[tuple[str, str, str]]:
-    for rule_code, pattern, replacement in _CAUSAL_RULES:
+def _match_first_causal_rule(
+    text: str,
+    rules: tuple[tuple[str, re.Pattern[str], str], ...] = _CAUSAL_RULES,
+) -> Optional[tuple[str, str, str]]:
+    for rule_code, pattern, replacement in rules:
         match = pattern.search(text)
         if match:
             return rule_code, match.group(0), replacement
@@ -363,6 +390,29 @@ def lint_causal_language(
             continue
         if in_references:
             report.skipped_safe_contexts += 1
+            continue
+        title_match = _H1_TITLE_RE.match(line) or _META_TITLE_RE.match(line)
+        if title_match:
+            title_txt = title_match.group(1).strip()
+            unquoted_t, _ = _mask_quotes(title_txt)
+            if not _DISCLAIMER_RE.search(title_txt) and not _RCT_CONTEXT_RE.search(title_txt):
+                matched_t = _match_first_causal_rule(
+                    _mask_benign_idioms(unquoted_t),
+                    rules=_TITLE_CAUSAL_RULES,
+                )
+                if matched_t is not None:
+                    finding_idx += 1
+                    _rc, matched_phrase, replacement = matched_t
+                    report.violations.append(
+                        CausalViolation(
+                            finding_id=f"CL-{finding_idx:03d}",
+                            line_number=line_no,
+                            sentence=title_txt,
+                            matched_phrase=matched_phrase,
+                            rule_code="CAUSAL_TITLE",
+                            suggested_replacement=replacement,
+                        )
+                    )
             continue
         if _HEADING_RE.match(line):
             continue

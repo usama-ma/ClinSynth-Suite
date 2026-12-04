@@ -1,5 +1,13 @@
 from .create_docx import create_docx_from_markdown, MarkdownDocxConverter
 from .pandoc_converter import convert_markdown_to_docx
+from .packaging_parity import (
+    PackagingParityReport,
+    ParityFinding,
+    generate_manifest_and_checksums,
+    sha256_bytes,
+    sha256_file,
+    verify_packaging_parity,
+)
 from .pandoc_bib_exporter import (
     BibEntry,
     compile_markdown_with_bib,
@@ -17,6 +25,12 @@ __all__ = [
     "create_docx_from_markdown",
     "MarkdownDocxConverter",
     "convert_markdown_to_docx",
+    "PackagingParityReport",
+    "ParityFinding",
+    "generate_manifest_and_checksums",
+    "sha256_bytes",
+    "sha256_file",
+    "verify_packaging_parity",
     "BibEntry",
     "compile_markdown_with_bib",
     "entries_from_screening_db",

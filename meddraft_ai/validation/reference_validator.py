@@ -49,7 +49,7 @@ import unicodedata
 from dataclasses import dataclass, field, asdict
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Optional
+from typing import Any, Mapping, Optional, Sequence
 from datetime import datetime, timezone
 
 # ─── Conditional imports ────────────────────────────────────────────────────
@@ -160,6 +160,10 @@ class ValidationResult:
     message: str = ""
     query_title: str = ""
     query_doi: str = ""
+    is_retracted: bool = False
+    is_corrigendum: bool = False
+    update_notices: list[str] = field(default_factory=list)
+    field_matches: dict[str, Optional[bool]] = field(default_factory=dict)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -253,6 +257,53 @@ def _request_with_retry(
 #  Tier 1 — CrossRef   (fastest, most reliable for DOIs)
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _extract_crossref_notices(msg: Mapping[str, Any]) -> tuple[bool, bool, list[str]]:
+    """Inspect CrossRef metadata for retraction or corrigendum/erratum updates."""
+    notices: list[str] = []
+    is_retracted = False
+    is_corrigendum = False
+
+    work_type = str(msg.get("type") or "").lower()
+    if "retract" in work_type:
+        is_retracted = True
+        notices.append(f"type:{work_type}")
+    elif any(k in work_type for k in ("corrigend", "correction", "errat")):
+        is_corrigendum = True
+        notices.append(f"type:{work_type}")
+
+    title_str = ((msg.get("title") or [""])[0] or "").lower()
+    if "retracted:" in title_str or title_str.startswith("retraction of") or "retraction note" in title_str:
+        is_retracted = True
+        notices.append("title:retracted")
+    if any(k in title_str for k in ("corrigendum", "erratum", "correction to:")):
+        is_corrigendum = True
+        notices.append("title:corrigendum")
+
+    for field_name in ("update-to", "updated-by"):
+        for upd in msg.get(field_name) or []:
+            if not isinstance(upd, Mapping):
+                continue
+            utype = str(upd.get("type") or upd.get("label") or "").lower()
+            udoi = str(upd.get("DOI") or "").strip()
+            if "retract" in utype:
+                is_retracted = True
+                notices.append(f"{field_name}:retraction{':' + udoi if udoi else ''}")
+            elif any(k in utype for k in ("corrigend", "correction", "errat")):
+                is_corrigendum = True
+                notices.append(f"{field_name}:corrigendum{':' + udoi if udoi else ''}")
+
+    rel = msg.get("relation") or {}
+    if isinstance(rel, Mapping):
+        if rel.get("is-retracted-by"):
+            is_retracted = True
+            notices.append("relation:is-retracted-by")
+        if rel.get("has-correction") or rel.get("is-corrected-by"):
+            is_corrigendum = True
+            notices.append("relation:has-correction")
+
+    return is_retracted, is_corrigendum, notices
+
+
 def _query_crossref_by_doi(doi: str) -> Optional[dict]:
     """Fetch paper metadata by DOI from CrossRef."""
     if not doi:
@@ -263,6 +314,7 @@ def _query_crossref_by_doi(doi: str) -> Optional[dict]:
         return None
     try:
         msg = resp.json().get("message", {})
+        is_ret, is_corr, notices = _extract_crossref_notices(msg)
         return {
             "source": "CrossRef",
             "title": (msg.get("title") or [""])[0],
@@ -279,6 +331,9 @@ def _query_crossref_by_doi(doi: str) -> Optional[dict]:
             "volume": msg.get("volume", ""),
             "issue": msg.get("issue", ""),
             "pages": msg.get("page", ""),
+            "is_retracted": is_ret,
+            "is_corrigendum": is_corr,
+            "update_notices": notices,
         }
     except (ValueError, KeyError, IndexError):
         return None
@@ -298,6 +353,7 @@ def _query_crossref_by_title(title: str) -> Optional[dict]:
             found_title = (item.get("title") or [""])[0]
             sim = title_similarity(title, found_title)
             if sim >= TITLE_MATCH_THRESHOLD:
+                is_ret, is_corr, notices = _extract_crossref_notices(item)
                 return {
                     "source": "CrossRef",
                     "title": found_title,
@@ -315,6 +371,9 @@ def _query_crossref_by_title(title: str) -> Optional[dict]:
                     "issue": item.get("issue", ""),
                     "pages": item.get("page", ""),
                     "_similarity": sim,
+                    "is_retracted": is_ret,
+                    "is_corrigendum": is_corr,
+                    "update_notices": notices,
                 }
     except (ValueError, KeyError, IndexError):
         pass
@@ -636,14 +695,13 @@ def validate_citation(citation: Citation, cache: dict) -> ValidationResult:
             result.verified_volume = paper.get("volume", "")
             result.verified_issue = paper.get("issue", "")
             result.verified_pages = paper.get("pages", "")
+            result.is_retracted = bool(paper.get("is_retracted", False))
+            result.is_corrigendum = bool(paper.get("is_corrigendum", False))
+            result.update_notices = list(paper.get("update_notices") or [])
             result.title_similarity = round(sim, 4)
+            result.field_matches = _compute_field_matches(citation, paper)
 
             # Determine status
-            # KEY INSIGHT: If the citation had a DOI and the API confirmed
-            # that DOI exists, accept it as verified regardless of title
-            # similarity.  A DOI is a globally unique identifier — if it
-            # resolves, the paper is real.  Title similarity only gates
-            # title-only fallback searches.
             doi_confirmed = (
                 citation.doi
                 and paper.get("doi")
@@ -660,7 +718,7 @@ def validate_citation(citation: Citation, cache: dict) -> ValidationResult:
                 continue  # below threshold, try next tier
 
             # Detect corrections
-            result.corrections = _detect_corrections(citation, paper)
+            result.corrections = _detect_corrections(citation, paper, field_matches=result.field_matches)
             if result.corrections:
                 result.message = f"Verified via {tier_name} with {len(result.corrections)} correction(s)"
             else:
@@ -677,6 +735,9 @@ def validate_citation(citation: Citation, cache: dict) -> ValidationResult:
                 "verified_year": result.verified_year,
                 "verified_doi": result.verified_doi,
                 "verified_journal": result.verified_journal,
+                "is_retracted": result.is_retracted,
+                "is_corrigendum": result.is_corrigendum,
+                "update_notices": result.update_notices,
                 "cached_at": datetime.now(timezone.utc).isoformat(),
             }
             return result
@@ -691,9 +752,62 @@ def validate_citation(citation: Citation, cache: dict) -> ValidationResult:
     return result
 
 
-def _detect_corrections(citation: Citation, paper: dict) -> list[str]:
+def _extract_surname_norm(author_str: str) -> str:
+    raw = (author_str or "").strip()
+    if not raw:
+        return ""
+    if "," in raw:
+        surname = raw.split(",", 1)[0].strip()
+    else:
+        parts = raw.split()
+        surname = parts[-1] if parts else raw
+    return normalise_title(surname)
+
+
+def _compute_field_matches(citation: Citation, paper: Mapping[str, Any]) -> dict[str, Optional[bool]]:
+    t_match: Optional[bool] = None
+    if citation.title and paper.get("title"):
+        t_match = title_similarity(citation.title, str(paper["title"])) >= TITLE_MATCH_THRESHOLD
+
+    a_match: Optional[bool] = None
+    if citation.authors and paper.get("authors"):
+        c_sur = _extract_surname_norm(citation.authors[0])
+        p_surs = [_extract_surname_norm(str(a)) for a in (paper.get("authors") or [])[:2]]
+        if c_sur and p_surs:
+            a_match = any(c_sur == ps or c_sur in ps.split() or ps in c_sur.split() for ps in p_surs if ps)
+
+    y_match: Optional[bool] = None
+    if citation.year and paper.get("year"):
+        y_match = int(citation.year) == int(paper["year"])
+
+    j_match: Optional[bool] = None
+    if citation.journal and paper.get("journal"):
+        j_match = title_similarity(citation.journal, str(paper["journal"])) >= 0.80
+
+    return {
+        "title_match": t_match,
+        "first_author_match": a_match,
+        "year_match": y_match,
+        "journal_match": j_match,
+    }
+
+
+def _detect_corrections(
+    citation: Citation,
+    paper: dict,
+    *,
+    field_matches: Optional[Mapping[str, Optional[bool]]] = None,
+) -> list[str]:
     """Compare user-provided metadata against API-verified metadata."""
     corrections = []
+    fm = field_matches or _compute_field_matches(citation, paper)
+
+    if fm.get("title_match") is False:
+        corrections.append(f"Title mismatch: '{citation.title}' → '{paper.get('title', '')}'")
+
+    if fm.get("first_author_match") is False:
+        p_first = (paper.get("authors") or ["?"])[0]
+        corrections.append(f"First author mismatch: '{citation.authors[0]}' → '{p_first}'")
 
     if citation.year and paper.get("year") and citation.year != paper["year"]:
         corrections.append(
@@ -712,6 +826,11 @@ def _detect_corrections(citation: Citation, paper: dict) -> list[str]:
             corrections.append(
                 f"DOI: {citation.doi} → {paper['doi']}"
             )
+
+    if paper.get("is_retracted"):
+        corrections.append("RETRACTED work notice detected by CrossRef.")
+    if paper.get("is_corrigendum"):
+        corrections.append("CORRIGENDUM/ERRATUM notice detected by CrossRef.")
 
     return corrections
 
@@ -884,18 +1003,77 @@ def save_cache(cache: dict, cache_dir: Path) -> None:
 #  Report generation
 # ═══════════════════════════════════════════════════════════════════════════
 
+def build_crossref_summary(
+    results: Sequence[ValidationResult],
+    *,
+    execution_id: str = "",
+) -> dict[str, Any]:
+    """Generate code-computed reference verification counts, failed DOIs, and flags."""
+    n_total = len(results)
+    resolved = [r for r in results if r.status in {"verified", "partial_match"}]
+    failed_dois = [
+        (r.query_doi or r.citation_id)
+        for r in results
+        if r.status in {"not_found", "error"}
+    ]
+    retracted_dois = [
+        (r.verified_doi or r.query_doi or r.citation_id)
+        for r in results
+        if r.is_retracted
+    ]
+    corrigendum_dois = [
+        (r.verified_doi or r.query_doi or r.citation_id)
+        for r in results
+        if r.is_corrigendum
+    ]
+    metadata_mismatches = [
+        {
+            "citation_id": r.citation_id,
+            "doi": r.verified_doi or r.query_doi,
+            "field_matches": dict(r.field_matches),
+            "corrections": list(r.corrections),
+        }
+        for r in results
+        if any(v is False for v in (r.field_matches or {}).values())
+    ]
+
+    if n_total == 0:
+        verdict = "VACUOUS"
+        exec_id = execution_id
+    else:
+        verdict = "FAIL" if (failed_dois or retracted_dois) else "PASS"
+        digest = hashlib.sha256(
+            "|".join(f"{r.citation_id}:{r.status}:{r.verified_doi}" for r in results).encode("utf-8")
+        ).hexdigest()[:10]
+        exec_id = execution_id or f"exec_refs_{digest}"
+
+    return {
+        "execution_id": exec_id,
+        "verdict": verdict,
+        "n_resolved": len(resolved),
+        "n_total": n_total,
+        "resolution_summary": f"{len(resolved)} / {n_total} resolved",
+        "failed_dois": failed_dois,
+        "retracted_dois": retracted_dois,
+        "corrigendum_dois": corrigendum_dois,
+        "metadata_mismatches": metadata_mismatches,
+    }
+
+
 def generate_report(results: list[ValidationResult], output_path: Path) -> dict:
     """Generate the JSON validation report."""
     verified = sum(1 for r in results if r.status == "verified")
     partial = sum(1 for r in results if r.status == "partial_match")
     not_found = sum(1 for r in results if r.status == "not_found")
     errors = sum(1 for r in results if r.status == "error")
+    code_summary = build_crossref_summary(results)
 
     report = {
         "meta": {
             "tool": f"MegaMedical Reference Validator v{VERSION}",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "tiers_used": ["CrossRef", "Semantic Scholar", "OpenAlex", "PubMed", "arXiv"],
+            "execution_id": code_summary["execution_id"],
         },
         "summary": {
             "total": len(results),
@@ -903,6 +1081,7 @@ def generate_report(results: list[ValidationResult], output_path: Path) -> dict:
             "partial_match": partial,
             "not_found": not_found,
             "errors": errors,
+            **code_summary,
         },
         "results": [asdict(r) for r in results],
     }
