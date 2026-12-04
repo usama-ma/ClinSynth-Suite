@@ -11,6 +11,7 @@ exclusion is accepted.
 from __future__ import annotations
 
 import csv
+import inspect
 import random
 import re
 from pathlib import Path
@@ -19,6 +20,11 @@ from typing import Any, Literal, Optional, Sequence
 from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
+from meddraft_ai.core.async_runner import (
+    resolve_max_concurrency,
+    run_bounded_async,
+    run_coro_sync,
+)
 from meddraft_ai.core.llm_client import LLMClient
 from meddraft_ai.screening.db import (
     DEFAULT_EXCLUSION_HIERARCHY,
@@ -561,14 +567,10 @@ class AIBatchScreener:
             f"Abstract: {rec.get('abstract') or '[No abstract provided]'}\n"
         )
 
-    def screen_record(self, rec: dict[str, Any]) -> AIScreeningResponse:
-        resp = self.llm.query_structured(
-            self._system_prompt(),
-            self._user_prompt(rec),
-            AIScreeningResponse,
-            temperature=0.0,
-            stage="screening",
-        )
+    @staticmethod
+    def _apply_grounding_guard(
+        resp: AIScreeningResponse, rec: dict[str, Any]
+    ) -> AIScreeningResponse:
         # Grounding guard: reject unverified EXCLUDE by downgrading to MAYBE
         if resp.decision == "EXCLUDE" and not _verify_quote_in_source(
             resp.verbatim_abstract_quote,
@@ -583,12 +585,62 @@ class AIBatchScreener:
             )
         return resp
 
+    def screen_record(self, rec: dict[str, Any]) -> AIScreeningResponse:
+        resp = self.llm.query_structured(
+            self._system_prompt(),
+            self._user_prompt(rec),
+            AIScreeningResponse,
+            temperature=0.0,
+            stage="screening",
+        )
+        return self._apply_grounding_guard(resp, rec)
+
+    async def ascreen_record(self, rec: dict[str, Any]) -> AIScreeningResponse:
+        """Async variant of ``screen_record`` supporting real or stubbed ``LLMClient``."""
+        aquery_fn = getattr(self.llm, "aquery_structured", None)
+        if inspect.iscoroutinefunction(aquery_fn):
+            resp = await aquery_fn(
+                self._system_prompt(),
+                self._user_prompt(rec),
+                AIScreeningResponse,
+                temperature=0.0,
+                stage="screening",
+            )
+        else:
+            import asyncio
+
+            resp = await asyncio.to_thread(
+                self.llm.query_structured,
+                self._system_prompt(),
+                self._user_prompt(rec),
+                AIScreeningResponse,
+                temperature=0.0,
+                stage="screening",
+            )
+        return self._apply_grounding_guard(resp, rec)
+
+    async def ascreen_records(
+        self,
+        records: Sequence[dict[str, Any]],
+        *,
+        max_concurrency: Optional[int] = None,
+    ) -> list[tuple[dict[str, Any], AIScreeningResponse]]:
+        """Screen a batch of records concurrently under a bounded semaphore."""
+        limit = resolve_max_concurrency(max_concurrency)
+
+        async def _worker(rec: dict[str, Any]) -> tuple[dict[str, Any], AIScreeningResponse]:
+            res = await self.ascreen_record(rec)
+            return rec, res
+
+        return await run_bounded_async(list(records), _worker, max_concurrency=limit)
+
     def screen_db(
         self,
         db: ScreeningDB,
         *,
         mode: Literal["ai_reviewer_2", "tail_screen"] = "ai_reviewer_2",
         limit: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Run high-recall AI screening on pending active records in ``screening.db``."""
         reviewer_col = "r2" if mode == "ai_reviewer_2" else "r1"
@@ -597,11 +649,16 @@ class AIBatchScreener:
         )
         if limit is not None:
             pending = pending[:limit]
+        if not pending:
+            return []
+
+        screened_pairs = run_coro_sync(
+            self.ascreen_records(pending, max_concurrency=max_concurrency)
+        )
 
         outputs: list[dict[str, Any]] = []
-        for rec in pending:
+        for rec, res in screened_pairs:
             rid = int(rec["record_id"])
-            res = self.screen_record(rec)
             db.update_record_fields(
                 rid,
                 ai_decision=res.decision,

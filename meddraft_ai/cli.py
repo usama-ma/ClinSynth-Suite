@@ -248,11 +248,46 @@ def build_parser() -> argparse.ArgumentParser:
     scr_ui.add_argument("--port", type=int, default=8501, help="Streamlit server port.")
 
     # Top-level `sync-overrides` shortcut required by the two-way CSV audit firewall
-    top_sync = sub.add_parser("sync-overrides", help="Ingest human CSV overrides back into screening.db before downstream drafting.")
-    top_sync.add_argument("--db", required=True, help="Path to screening.db.")
+    top_sync = sub.add_parser("sync-overrides", help="Ingest human CSV overrides back into screening.db and/or meta/*.json before downstream drafting.")
+    top_sync.add_argument("--db", default=None, help="Path to screening.db (optional for Stage 1-3 meta sync).")
+    top_sync.add_argument("--project-dir", default=None, help="Project directory containing audit_exports/, meta/, and optional screening.db.")
+    top_sync.add_argument("--meta-dir", default=None, help="Directory for locked Stage 1-3 meta/*.json files.")
     top_sync.add_argument("--audit-dir", default=None, help="Path to audit_exports directory.")
     top_sync.add_argument("--csv", default=None, help="Single audit CSV file to sync.")
     top_sync.add_argument("--strict-verified", action="store_true", help="Require human_verified=1 and exit 1 if downstream is blocked.")
+
+    # Stage 1: Template-driven extraction over SHA-256 cached Docling IMRaD chunks
+    ext_parser = sub.add_parser("extract-template", help="Run template-driven extraction over cached PDF IMRaD chunks.")
+    ext_parser.add_argument("--project-dir", required=True, help="Project directory for cache/, meta/, and audit_exports/.")
+    ext_parser.add_argument("--template", required=True, help="Path to extraction_template.json or .yaml.")
+    ext_parser.add_argument("--pdfs", nargs="*", default=None, help="Study PDF paths to extract.")
+    ext_parser.add_argument("--studies-json", default=None, help="JSON file listing [{study_id, pdf_path}].")
+    ext_parser.add_argument("--max-concurrency", type=int, default=None, help="Max concurrent EXTRACTION_MODEL calls (default 5).")
+    ext_parser.add_argument("--force-reparse", action="store_true", help="Bypass SHA-256 PDF parse cache.")
+
+    # Stage 2: Hybrid trustworthiness & critical appraisal tools
+    app_parser = sub.add_parser("appraise", help="Run Stage 2 trustworthiness or critical appraisal tools.")
+    app_parser.add_argument("--project-dir", required=True, help="Project directory for study_spec.json, cache/, meta/, and audit_exports/.")
+    app_parser.add_argument(
+        "--tool",
+        required=True,
+        choices=["inspect-sr", "rob2", "robins-i", "jbi-nos", "amstar2-robis"],
+        help="Appraisal engine to run.",
+    )
+    app_parser.add_argument("--input-json", required=True, help="JSON file containing study/review inputs for the chosen tool.")
+    app_parser.add_argument("--max-concurrency", type=int, default=None, help="Max concurrent API / EXTRACTION_MODEL calls (default 5).")
+
+    # Stage 3A: Umbrella review CCA overlap matrix & discordance writer
+    cca_parser = sub.add_parser("cca", help="Compute primary-study overlap matrix and Corrected Covered Area (CCA) for Umbrella Reviews.")
+    cca_parser.add_argument("--project-dir", required=True, help="Project directory for meta/ and audit_exports/.")
+    cca_parser.add_argument("--input-json", required=True, help="JSON mapping review_id -> primary_studies (or list of review metadata dicts).")
+    cca_parser.add_argument("--draft-discordance", action="store_true", help="Invoke WRITING_MODEL DiscordanceWriter when review conclusions conflict.")
+
+    # Stage 3B: Per-outcome GRADE certainty engine
+    grade_parser = sub.add_parser("grade", help="Compute deterministic per-outcome GRADE certainty ratings from locked meta/ inputs.")
+    grade_parser.add_argument("--project-dir", required=True, help="Project directory containing meta/ and audit_exports/.")
+    grade_parser.add_argument("--input-json", required=True, help="JSON file containing outcome dict or list of outcome inputs.")
+    grade_parser.add_argument("--draft-footnotes", action="store_true", help="Draft Summary of Findings footnotes via WRITING_MODEL.")
 
     return parser
 
@@ -262,23 +297,306 @@ def _run_sync_overrides(args: argparse.Namespace) -> int:
     from meddraft_ai.screening.db import ScreeningDB
 
     try:
-        db = ScreeningDB(args.db)
-        if args.csv:
+        proj_dir = Path(args.project_dir) if getattr(args, "project_dir", None) else None
+        db_path = getattr(args, "db", None)
+        if db_path is None and proj_dir is not None and (proj_dir / "screening.db").is_file():
+            db_path = proj_dir / "screening.db"
+        db = ScreeningDB(db_path) if db_path is not None else None
+
+        meta_dir = getattr(args, "meta_dir", None)
+        if meta_dir is None and proj_dir is not None:
+            meta_dir = proj_dir / "meta"
+
+        audit_dir = getattr(args, "audit_dir", None)
+        if audit_dir is None and proj_dir is not None:
+            audit_dir = proj_dir / "audit_exports"
+        elif audit_dir is None and db_path is not None:
+            audit_dir = Path(db_path).parent / "audit_exports"
+
+        csv_arg = getattr(args, "csv", None)
+        if csv_arg:
             report = sync_csv_file(
-                db, args.csv, require_human_verified=args.strict_verified
+                db,
+                csv_arg,
+                meta_dir=meta_dir,
+                require_human_verified=args.strict_verified,
             )
-        elif args.audit_dir:
+        elif audit_dir:
             report = sync_audit_directory(
-                db, args.audit_dir, require_human_verified=args.strict_verified
+                db,
+                audit_dir,
+                meta_dir=meta_dir,
+                require_human_verified=args.strict_verified,
             )
         else:
-            default_dir = Path(args.db).parent / "audit_exports"
-            report = sync_audit_directory(
-                db, default_dir, require_human_verified=args.strict_verified
-            )
+            raise ValueError("Provide --project-dir, --db, --audit-dir, or --csv.")
+
         print(json.dumps({"success": True, **report.to_dict()}, indent=2))
         if args.strict_verified and not report.downstream_ready:
             return 1
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_extract_template(args: argparse.Namespace) -> int:
+    from meddraft_ai.extraction.template_extractor import (
+        TemplateExtractorSpecialist,
+        export_extraction_review_csv,
+        load_extraction_template,
+        save_extracted_studies_meta,
+    )
+
+    try:
+        proj = Path(args.project_dir)
+        template = load_extraction_template(args.template)
+        items: list[tuple[str, str]] = []
+        if args.studies_json:
+            raw_list = json.loads(Path(args.studies_json).read_text(encoding="utf-8-sig"))
+            for entry in raw_list:
+                items.append((str(entry["study_id"]), str(entry["pdf_path"])))
+        for pdf in args.pdfs or []:
+            p = Path(pdf)
+            items.append((p.stem, str(p)))
+        if not items:
+            raise ValueError("No study PDFs supplied via --pdfs or --studies-json.")
+
+        extractor = TemplateExtractorSpecialist(template, project_dir=proj)
+        results = extractor.extract_batch(
+            items,
+            max_concurrency=args.max_concurrency,
+            force_reparse=args.force_reparse,
+        )
+        meta_path = save_extracted_studies_meta(results, proj / "meta" / "extracted_studies.json")
+        csv_path = export_extraction_review_csv(
+            results, proj / "audit_exports" / "extraction_review.csv", template=template
+        )
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "study_count": len(results),
+                    "meta_path": str(meta_path),
+                    "csv_path": str(csv_path),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_appraise(args: argparse.Namespace) -> int:
+    from meddraft_ai.appraisal.amstar2_robis import (
+        AMSTAR2ROBISAssessor,
+        ReviewAppraisalInput,
+        export_amstar2_robis_outputs,
+    )
+    from meddraft_ai.appraisal.inspect_sr import (
+        InspectSREngine,
+        InspectSRStudyInput,
+        export_inspect_sr_outputs,
+    )
+    from meddraft_ai.appraisal.jbi_nos import (
+        JBINOSAssessor,
+        JBINOSStudyInput,
+        export_jbi_nos_outputs,
+    )
+    from meddraft_ai.appraisal.rob2 import (
+        RoB2Assessor,
+        RoB2StudyInput,
+        export_rob2_outputs,
+    )
+    from meddraft_ai.appraisal.robins_i import (
+        RobinsIAssessor,
+        RobinsIStudyInput,
+        export_robins_i_outputs,
+    )
+    from meddraft_ai.core.study_router import StudyRouter
+
+    try:
+        proj = Path(args.project_dir)
+        raw_payload = json.loads(Path(args.input_json).read_text(encoding="utf-8-sig"))
+        entries = raw_payload if isinstance(raw_payload, list) else raw_payload.get("studies") or raw_payload.get("reviews") or [raw_payload]
+
+        if args.tool == "inspect-sr":
+            engine = InspectSREngine(project_dir=proj)
+            res = engine.evaluate_batch(
+                [InspectSRStudyInput.model_validate(e) for e in entries],
+                max_concurrency=args.max_concurrency,
+            )
+            meta_p, csv_p = export_inspect_sr_outputs(
+                res,
+                meta_path=proj / "meta" / "inspect_sr_results.json",
+                csv_path=proj / "audit_exports" / "inspect_sr_review.csv",
+            )
+        elif args.tool == "rob2":
+            assessor = RoB2Assessor(project_dir=proj)
+            res = assessor.assess_batch(
+                [RoB2StudyInput.model_validate(e) for e in entries],
+                max_concurrency=args.max_concurrency,
+            )
+            meta_p, csv_p = export_rob2_outputs(
+                res,
+                meta_path=proj / "meta" / "rob2_results.json",
+                csv_path=proj / "audit_exports" / "rob2_review.csv",
+            )
+        elif args.tool == "robins-i":
+            router = StudyRouter.from_project_dir(proj)
+            assessor_ri = RobinsIAssessor(project_dir=proj, study_spec=router.spec)
+            res = assessor_ri.assess_batch(
+                [RobinsIStudyInput.model_validate(e) for e in entries],
+                max_concurrency=args.max_concurrency,
+            )
+            meta_p, csv_p = export_robins_i_outputs(
+                res,
+                meta_path=proj / "meta" / "robins_i_results.json",
+                csv_path=proj / "audit_exports" / "robins_i_review.csv",
+            )
+        elif args.tool == "jbi-nos":
+            assessor_jbi = JBINOSAssessor(project_dir=proj)
+            res = assessor_jbi.assess_batch(
+                [JBINOSStudyInput.model_validate(e) for e in entries],
+                max_concurrency=args.max_concurrency,
+            )
+            meta_p, csv_p = export_jbi_nos_outputs(
+                res,
+                meta_path=proj / "meta" / "jbi_nos_results.json",
+                csv_path=proj / "audit_exports" / "jbi_nos_review.csv",
+            )
+        else:
+            assessor_am = AMSTAR2ROBISAssessor(project_dir=proj)
+            res = assessor_am.assess_batch(
+                [ReviewAppraisalInput.model_validate(e) for e in entries],
+                max_concurrency=args.max_concurrency,
+            )
+            meta_p, csv_p = export_amstar2_robis_outputs(
+                res,
+                meta_path=proj / "meta" / "amstar2_robis_results.json",
+                csv_path=proj / "audit_exports" / "amstar2_robis_review.csv",
+            )
+
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "tool": args.tool,
+                    "count": len(res),
+                    "meta_path": str(meta_p),
+                    "csv_path": str(csv_p),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_cca(args: argparse.Namespace) -> int:
+    from meddraft_ai.synthesis.cca_overlap import (
+        DiscordanceWriter,
+        ReviewMetadataForCCA,
+        compute_cca_overlap,
+        export_cca_outputs,
+    )
+
+    try:
+        proj = Path(args.project_dir)
+        raw = json.loads(Path(args.input_json).read_text(encoding="utf-8-sig"))
+        reviews_meta: list[ReviewMetadataForCCA] = []
+        mapping: dict[str, list[str]] = {}
+
+        if isinstance(raw, dict) and "reviews" in raw:
+            for rv in raw["reviews"]:
+                obj = ReviewMetadataForCCA.model_validate(rv)
+                reviews_meta.append(obj)
+                mapping[obj.review_id] = list(obj.primary_studies)
+        elif isinstance(raw, dict):
+            mapping = {str(k): list(v) for k, v in raw.items()}
+        elif isinstance(raw, list):
+            for rv in raw:
+                obj = ReviewMetadataForCCA.model_validate(rv)
+                reviews_meta.append(obj)
+                mapping[obj.review_id] = list(obj.primary_studies)
+        else:
+            raise ValueError("Unsupported CCA input JSON format.")
+
+        cca_res = compute_cca_overlap(mapping)
+        if args.draft_discordance and reviews_meta:
+            writer = DiscordanceWriter()
+            if writer.has_discordance(reviews_meta):
+                cca_res.discordance_narrative = writer.draft_discordance_explanation(
+                    cca_res, reviews_meta
+                )
+
+        json_p, md_p, csv_p = export_cca_outputs(
+            cca_res,
+            meta_json_path=proj / "meta" / "overlap_cca.json",
+            meta_md_path=proj / "meta" / "overlap_cca.md",
+            csv_path=proj / "audit_exports" / "overlap_matrix.csv",
+            reviews=reviews_meta,
+        )
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "overall_cca": cca_res.overall_cca,
+                    "overall_cca_percent": cca_res.overall_cca_percent,
+                    "overall_band": cca_res.overall_band,
+                    "meta_json": str(json_p),
+                    "meta_md": str(md_p),
+                    "csv_path": str(csv_p),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_grade(args: argparse.Namespace) -> int:
+    from meddraft_ai.synthesis.grade_engine import (
+        GRADEEngine,
+        GRADEOutcomeInput,
+        export_grade_outputs,
+    )
+
+    try:
+        proj = Path(args.project_dir)
+        raw = json.loads(Path(args.input_json).read_text(encoding="utf-8-sig"))
+        items = raw if isinstance(raw, list) else raw.get("outcomes") or [raw]
+        engine = GRADEEngine(meta_dir=proj / "meta")
+        profiles = engine.evaluate_all(
+            [GRADEOutcomeInput.model_validate(x) for x in items],
+            draft_footnotes=args.draft_footnotes,
+        )
+        meta_p, csv_p = export_grade_outputs(
+            profiles,
+            meta_path=proj / "meta" / "grade_evidence_profile.json",
+            csv_path=proj / "audit_exports" / "grade_review.csv",
+        )
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "outcome_count": len(profiles),
+                    "profiles": [
+                        {"outcome": p.outcome, "certainty": p.certainty}
+                        for p in profiles
+                    ],
+                    "meta_path": str(meta_p),
+                    "csv_path": str(csv_p),
+                },
+                indent=2,
+            )
+        )
         return 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
@@ -496,9 +814,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_screen(args)
     if args.command == "sync-overrides":
         return _run_sync_overrides(args)
+    if args.command == "extract-template":
+        return _run_extract_template(args)
+    if args.command == "appraise":
+        return _run_appraise(args)
+    if args.command == "cca":
+        return _run_cca(args)
+    if args.command == "grade":
+        return _run_grade(args)
 
     if args.command != "refs":
-        print(json.dumps({"error": "Unknown command. Use 'refs', 'sr', 'screen', or 'sync-overrides'."}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "error": (
+                        "Unknown command. Use 'refs', 'sr', 'screen', 'sync-overrides', "
+                        "'extract-template', 'appraise', 'cca', or 'grade'."
+                    )
+                },
+                indent=2,
+            )
+        )
         return 1
 
     try:

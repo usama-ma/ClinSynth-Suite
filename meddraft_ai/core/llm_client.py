@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import logging
@@ -284,3 +285,43 @@ class LLMClient:
 
         # Ensure no None remains
         return [r if r is not None else '{"verdict": "UNSURE", "reason": "No response"}' for r in results]
+
+    async def aquery(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_path: Optional[str] = None,
+        stage: Optional[str] = None,
+        model_override: Optional[str] = None,
+    ) -> str:
+        """Async wrapper around ``query`` using ``asyncio.to_thread``."""
+        return await asyncio.to_thread(
+            self.query,
+            system_prompt,
+            user_prompt,
+            image_path=image_path,
+            stage=stage,
+            model_override=model_override,
+        )
+
+    async def aquery_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: Type[T],
+        temperature: float = 0.0,
+        image_paths: Optional[list[str]] = None,
+        stage: Optional[str] = None,
+        model_override: Optional[str] = None,
+    ) -> T:
+        """Async wrapper around ``query_structured`` using ``asyncio.to_thread``."""
+        return await asyncio.to_thread(
+            self.query_structured,
+            system_prompt,
+            user_prompt,
+            response_model,
+            temperature=temperature,
+            image_paths=image_paths,
+            stage=stage,
+            model_override=model_override,
+        )

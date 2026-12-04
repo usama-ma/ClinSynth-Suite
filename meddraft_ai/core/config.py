@@ -39,6 +39,9 @@ class Config:
     # Token & Context Limits
     MAX_CONTEXT_TOKENS: int = 100000
     LLM_TEMPERATURE: float = 0.2
+    LLM_MAX_CONCURRENCY: int = field(
+        default_factory=lambda: max(1, int(os.getenv("LLM_MAX_CONCURRENCY", "5")))
+    )
 
     # --- OCR & Page Mapping Configuration ---
     OCR_ENABLED: bool = field(default_factory=lambda: os.getenv("OCR_ENABLED", "true").lower() == "true")

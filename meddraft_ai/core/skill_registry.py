@@ -58,6 +58,15 @@ REGISTERED_PROMPT_SUBDIRS: List[str] = [
     "results-analysis",
     "nature-portfolio-playbook",
     "nature-paper-skills",  # manifest + section-contract references
+    # Stage 1–3 ClinSynth-Suite extraction, appraisal, and synthesis prompts
+    "template-extractor",
+    "inspect-sr-appraisal",
+    "rob2-appraisal",
+    "robins-i-appraisal",
+    "jbi-nos-appraisal",
+    "amstar2-robis-appraisal",
+    "discordance-writer",
+    "grade-sof-writer",
 ]
 
 # Skill name → trigger phrases used by match_skill_for_task() for automatic
@@ -410,3 +419,14 @@ class SkillRegistry:
             if routed:
                 return self.get_skill(routed)
             raise
+
+
+def resolve_prompt_path(pack_name: str, filename: str = "SKILL.md") -> Path | None:
+    """Resolve a single-segment prompt pack file under ``PROMPTS_DIR`` if present."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", pack_name or ""):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", filename or ""):
+        return None
+    candidate = get_config().PROMPTS_DIR / pack_name / filename
+    return candidate if candidate.is_file() else None
+

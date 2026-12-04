@@ -34,6 +34,25 @@ from .schemas import (
 from .semantic_chunker import SemanticDocumentChunker
 from .grounding_verifier import GroundingVerifier
 from .study_extractor import StudyExtractor
+from .parse_cache import (
+    CachedPDFParse,
+    DoclingParseCache,
+    compute_pdf_sha256,
+    render_imrad_chunk,
+    resolve_cache_db_path,
+)
+from .template_extractor import (
+    NOT_REPORTED,
+    ExtractedCell,
+    ExtractionTemplate,
+    StudyTemplateExtraction,
+    TemplateExtractorSpecialist,
+    TemplateFieldSpec,
+    export_extraction_review_csv,
+    load_extraction_template,
+    save_extracted_studies_meta,
+    verify_extracted_cell,
+)
 
 try:
     from .converter import DocumentConverter, ProcessedDocumentBundle
@@ -73,4 +92,19 @@ __all__ = [
     "SemanticDocumentChunker",
     "GroundingVerifier",
     "StudyExtractor",
+    "CachedPDFParse",
+    "DoclingParseCache",
+    "compute_pdf_sha256",
+    "render_imrad_chunk",
+    "resolve_cache_db_path",
+    "NOT_REPORTED",
+    "ExtractedCell",
+    "ExtractionTemplate",
+    "StudyTemplateExtraction",
+    "TemplateExtractorSpecialist",
+    "TemplateFieldSpec",
+    "export_extraction_review_csv",
+    "load_extraction_template",
+    "save_extracted_studies_meta",
+    "verify_extracted_cell",
 ]

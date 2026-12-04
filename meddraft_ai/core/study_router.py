@@ -258,6 +258,8 @@ class StudySpec:
     writing_model: Optional[str] = None
     citation_style: str = "Harvard"
     pico: dict[str, Any] = field(default_factory=dict)
+    pre_specified_confounders: list[str] = field(default_factory=list)
+    co_interventions: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -283,6 +285,8 @@ class StudySpec:
             "writing_model",
             "citation_style",
             "pico",
+            "pre_specified_confounders",
+            "co_interventions",
         }
         extra = {k: v for k, v in data.items() if k not in known_keys}
         return cls(
@@ -297,6 +301,16 @@ class StudySpec:
             writing_model=data.get("writing_model"),
             citation_style=str(data.get("citation_style") or "Harvard"),
             pico=dict(data.get("pico") or {}),
+            pre_specified_confounders=[
+                str(x).strip()
+                for x in (data.get("pre_specified_confounders") or [])
+                if str(x).strip()
+            ],
+            co_interventions=[
+                str(x).strip()
+                for x in (data.get("co_interventions") or [])
+                if str(x).strip()
+            ],
             extra=extra,
         )
 
