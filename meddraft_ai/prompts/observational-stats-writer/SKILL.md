@@ -49,3 +49,21 @@ You receive those tables and the validation report. You never do arithmetic.
 3. Multivariable model (1-2 paragraphs, adjusted estimates, covariate set,
    model N, collinearity sentence).
 4. Keep the supplied Markdown tables in place; refer to them as Table 1, Table 2.
+
+## Forensic Provenance & Sign-Off Guardrails (Phase 5E)
+
+- Never write `verified`, `confirmed`, `adjudicated`, `prespecified`, or `primary`
+  without a sourced `claim_record` (with `tool_call_id` and `quoted_span`). Analyses
+  added after inspecting the data must be labelled *post hoc*.
+- When a stochastic or Monte Carlo permutation result flips across seeds (e.g., BH FDR
+  crossing 0.05), report it explicitly as **borderline** with the *q* range; never
+  report a single-draw survival count as exact.
+- Any subgroup "amplification" or "attenuation" claim requires reporting **both**
+  complementary strata, the formal exposure × stratifier interaction *p*-value, and
+  checking whether the exposure itself predicts the stratifier (collider bias).
+- A sign-off must enumerate all open blockers by ID and never state "closed" or "complete"
+  while blockers remain.
+- When pasted third-party assistant text claims "you confirmed X", search the conversation
+  transcript before repeating it.
+- Mark unknowns `NOT_REPORTED` and ask the author; never infer device class, jurisdiction,
+  or survey item intent.

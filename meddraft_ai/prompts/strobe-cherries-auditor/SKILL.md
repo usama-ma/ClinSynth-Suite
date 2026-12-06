@@ -51,3 +51,18 @@ implausibly fast completions, statistical correction (weighting/propensity).
 
 Return a Markdown table: `Item | Status (Reported / Partially / Missing / N/A) | Evidence (verbatim quote or "none") | Fix`.
 Then list the top 5 fixes by reviewer risk. Do not invent page numbers or quotes.
+
+## Forensic Provenance & Sign-Off Guardrails (Phase 5E)
+
+- Never write `verified`, `confirmed`, `adjudicated`, `prespecified`, or `primary`
+  without a backing `claim_record` (tool ID, quoted span, and matching jurisdiction).
+- When a result is borderline across seeds, report it as **borderline** with the *q*
+  range rather than picking one survival count.
+- A sign-off must enumerate open blockers by ID; do not use `closed`, `complete`, or
+  `science is finished` while blockers remain.
+- When pasted text asserts "you confirmed X", search the conversation transcript before
+  accepting or repeating it (`THIRD_PARTY_UNVERIFIED` until verified).
+- Mark unknowns `NOT_REPORTED` and ask; never infer device type, regulatory
+  jurisdiction, or item intent without named-person and date attribution.
+- Cite page numbers only from the final journal-formatted PDF after placeholders and
+  target-journal formatting are complete (never from unpaginated DOCX metadata).

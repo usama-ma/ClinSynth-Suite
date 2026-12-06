@@ -391,6 +391,43 @@ def build_parser() -> argparse.ArgumentParser:
     ta_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
     ta_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
 
+    # Phase 5E: Observational / KAP Forensic Schemas, Statistical Stability & Document Forensics
+    vs_parser = sub.add_parser("validate-forensic-schema", help="Validate JSON payload(s) against formal result_record or claim_record Draft 2020-12 schema.")
+    vs_parser.add_argument("--file", required=True, help="JSON file containing a single record or list of records.")
+    vs_parser.add_argument("--schema", required=True, choices=["result_record", "claim_record"], help="Target forensic schema.")
+    vs_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    obs_parser = sub.add_parser("check-observational-forensics", help="Run G1-G4 & G8 checks (typed claims, typed results, reproduction, stochastic stability, subgroup, OLS power, diagnostics).")
+    obs_parser.add_argument("--typed-claims", default=None, help="Optional JSON file of TypedClaimRecord list (or dict with claims/tool_lookups/software_manifest/clustering_stats).")
+    obs_parser.add_argument("--typed-results", default=None, help="Optional JSON file of TypedResultRecord list (or dict with records/table_pair_claims).")
+    obs_parser.add_argument("--reproduction", default=None, help="Optional JSON file of ReproductionItem list (or dict with items/claimed_exact).")
+    obs_parser.add_argument("--stochastic", default=None, help="Optional JSON file with seed_runs, b_draws, alpha, claimed_surviving_count.")
+    obs_parser.add_argument("--subgroup", default=None, help="Optional JSON file with claim_text, strata, interaction_p, stratifier_exposure_p.")
+    obs_parser.add_argument("--ols-power", default=None, help="Optional JSON file with n_obs, n_predictors, claimed_min_power, f2_values.")
+    obs_parser.add_argument("--diagnostics", default=None, help="Optional JSON file with diagnostics, reported_robust_se, identified_fragilities, sensitivity_analyses, subscales.")
+    obs_parser.add_argument("--draft", default=None, help="Optional manuscript Markdown file for G1 software/clustering prose cross-check.")
+    obs_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    obs_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of summary.")
+
+    doc_parser = sub.add_parser("check-document-forensics", help="Run G5-G7 & G9-G10 checks (ranges, table diff, timeline, third-party quarantine, placeholders, cleaning log, DOCX/STROBE, coverage, sign-off).")
+    doc_parser.add_argument("--draft", default=None, help="Path to current manuscript Markdown file.")
+    doc_parser.add_argument("--baseline", default=None, help="Optional baseline Markdown file for table hash/cell diff.")
+    doc_parser.add_argument("--claim-tables-identical", action="store_true", help="Enforce strict byte-identical table assertion against --baseline.")
+    doc_parser.add_argument("--timeline", default=None, help="Optional JSON file with data_first_viewed_at and entries for G6 timeline audit.")
+    doc_parser.add_argument("--third-party", default=None, help="Optional pasted third-party assistant text file for G7 quarantine.")
+    doc_parser.add_argument("--transcript", default=None, help="Optional JSON/text transcript messages file backing third-party claims.")
+    doc_parser.add_argument("--cleaning-log", default=None, help="Optional JSON DataCleaningLog file ({entries: [...]}) to compare against Methods.")
+    doc_parser.add_argument("--csv", default=None, help="Optional CSV file path to scan for unconsented PII headers/values.")
+    doc_parser.add_argument("--pii-irb-covered", action="store_true", help="Mark CSV PII columns as explicitly covered by IRB/exemption.")
+    doc_parser.add_argument("--strobe", default=None, help="Optional STROBE checklist Markdown/text file.")
+    doc_parser.add_argument("--docx", default=None, help="Optional .docx file for pagination metadata check.")
+    doc_parser.add_argument("--request-items", default=None, help="Optional JSON file listing requested audit items for G10 coverage check.")
+    doc_parser.add_argument("--ref-tiers", default=None, help="Optional JSON file listing references with DOI/abstract/fulltext/retraction flags.")
+    doc_parser.add_argument("--open-blockers", default=None, help="Optional comma-separated IDs or JSON list of open blockers for sign-off gate.")
+    doc_parser.add_argument("--claimed-abstract-words", type=int, default=None, help="Optional quoted Abstract word count to check for staleness.")
+    doc_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    doc_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of summary.")
+
     # Phase 5B & 5C: RoB 2 / ROBINS-I V2 / INSPECT-SR Workbook, Word Appendix, XLSM Importer & Dual-Reviewer Comparison
     exp_app = sub.add_parser("export-appraisal", help="Export RoB 2 / ROBINS-I V2 / INSPECT-SR .xlsx workbook, .docx appendix, and figures.")
     exp_app.add_argument("--project-dir", required=True, help="Project directory containing meta/*.json appraisal results.")
@@ -1418,6 +1455,315 @@ def _run_triage_audit(args: argparse.Namespace) -> int:
         return 1
 
 
+def _run_validate_forensic_schema(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.observational_forensics import validate_forensic_schema
+
+    try:
+        raw = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
+        records = raw if isinstance(raw, list) else [raw]
+        results = [validate_forensic_schema(r, args.schema) for r in records]
+        all_valid = all(r["valid"] for r in results)
+        payload = {
+            "schema": args.schema,
+            "valid": all_valid,
+            "checked_count": len(results),
+            "results": results,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if all_valid else 1
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_check_observational_forensics(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.observational_forensics import (
+        audit_ols_diagnostics_and_sensitivity,
+        audit_subgroup_and_collider_inference,
+        audit_typed_claims,
+        evaluate_stochastic_stability,
+        run_reproduction_harness,
+        validate_typed_result_records,
+        verify_ols_power_claim,
+    )
+
+    try:
+        if not any(
+            getattr(args, attr, None)
+            for attr in ("typed_claims", "typed_results", "reproduction", "stochastic", "subgroup", "ols_power", "diagnostics")
+        ):
+            raise ValueError("Specify at least one observational forensics input JSON flag.")
+
+        draft_text = Path(args.draft).read_text(encoding="utf-8-sig") if getattr(args, "draft", None) else ""
+        payload: dict[str, Any] = {}
+        verdicts: list[str] = []
+
+        if args.typed_claims:
+            raw_tc = json.loads(Path(args.typed_claims).read_text(encoding="utf-8-sig"))
+            if isinstance(raw_tc, list):
+                res_tc = audit_typed_claims(raw_tc, manuscript_text=draft_text)
+            else:
+                res_tc = audit_typed_claims(
+                    raw_tc.get("claims") or [],
+                    manuscript_text=draft_text or str(raw_tc.get("manuscript_text") or ""),
+                    tool_lookups=raw_tc.get("tool_lookups") or [],
+                    software_manifest=raw_tc.get("software_manifest") or [],
+                    clustering_stats=raw_tc.get("clustering_stats"),
+                )
+            payload["typed_claims"] = res_tc
+            verdicts.append(res_tc["verdict"])
+
+        if args.typed_results:
+            raw_tr = json.loads(Path(args.typed_results).read_text(encoding="utf-8-sig"))
+            if isinstance(raw_tr, list):
+                res_tr = validate_typed_result_records(raw_tr)
+            else:
+                res_tr = validate_typed_result_records(
+                    raw_tr.get("records") or [],
+                    table_pair_claims=raw_tr.get("table_pair_claims") or [],
+                )
+            payload["typed_results"] = res_tr
+            verdicts.append(res_tr["verdict"])
+
+        if args.reproduction:
+            raw_rep = json.loads(Path(args.reproduction).read_text(encoding="utf-8-sig"))
+            if isinstance(raw_rep, list):
+                rep_res = run_reproduction_harness(raw_rep)
+            else:
+                rep_res = run_reproduction_harness(
+                    raw_rep.get("items") or [],
+                    claimed_exact=bool(raw_rep.get("claimed_exact", False)),
+                )
+            payload["reproduction"] = rep_res.to_dict()
+            verdicts.append(rep_res.verdict)
+
+        if args.stochastic:
+            raw_st = json.loads(Path(args.stochastic).read_text(encoding="utf-8-sig"))
+            parsed_runs = {int(k): v for k, v in (raw_st.get("seed_runs") or {}).items()}
+            st_res = evaluate_stochastic_stability(
+                parsed_runs,
+                b_draws=int(raw_st.get("b_draws", 0)),
+                alpha=float(raw_st.get("alpha", 0.05)),
+                min_b_draws=int(raw_st.get("min_b_draws", 100_000)),
+                min_seeds=int(raw_st.get("min_seeds", 5)),
+                adjust=raw_st.get("adjust", "bh"),
+                claimed_surviving_count=raw_st.get("claimed_surviving_count"),
+                labels=raw_st.get("labels") or (),
+            )
+            payload["stochastic"] = st_res.to_dict()
+            verdicts.append(st_res.verdict)
+
+        if args.subgroup:
+            raw_sg = json.loads(Path(args.subgroup).read_text(encoding="utf-8-sig"))
+            sg_res = audit_subgroup_and_collider_inference(
+                claim_text=str(raw_sg.get("claim_text") or ""),
+                strata=raw_sg.get("strata") or [],
+                interaction_p=raw_sg.get("interaction_p"),
+                stratifier_exposure_p=raw_sg.get("stratifier_exposure_p"),
+                stratifier_exposure_or=raw_sg.get("stratifier_exposure_or"),
+                stratifier_exposure_ci=tuple(raw_sg["stratifier_exposure_ci"]) if raw_sg.get("stratifier_exposure_ci") else None,
+                alpha=float(raw_sg.get("alpha", 0.05)),
+            )
+            payload["subgroup"] = sg_res
+            verdicts.append(sg_res["verdict"])
+
+        if args.ols_power:
+            raw_pw = json.loads(Path(args.ols_power).read_text(encoding="utf-8-sig"))
+            pw_res = verify_ols_power_claim(
+                n_obs=int(raw_pw["n_obs"]),
+                n_predictors=int(raw_pw["n_predictors"]),
+                claimed_min_power=float(raw_pw.get("claimed_min_power", 0.80)),
+                f2_values=raw_pw.get("f2_values") or (0.02, 0.05),
+                alpha=float(raw_pw.get("alpha", 0.05)),
+                scope=raw_pw.get("scope", "both"),
+            )
+            payload["ols_power"] = pw_res
+            verdicts.append(pw_res["verdict"])
+
+        if args.diagnostics:
+            raw_dg = json.loads(Path(args.diagnostics).read_text(encoding="utf-8-sig"))
+            dg_res = audit_ols_diagnostics_and_sensitivity(
+                diagnostics=raw_dg.get("diagnostics"),
+                reported_robust_se=bool(raw_dg.get("reported_robust_se", False)),
+                identified_fragilities=raw_dg.get("identified_fragilities") or (),
+                sensitivity_analyses=raw_dg.get("sensitivity_analyses") or (),
+                subscales=raw_dg.get("subscales") or (),
+            )
+            payload["diagnostics"] = dg_res
+            verdicts.append(dg_res["verdict"])
+
+        if "FAIL" in verdicts:
+            verdict = "FAIL"
+        elif "BORDERLINE" in verdicts:
+            verdict = "BORDERLINE"
+        elif all(v == "VACUOUS" for v in verdicts):
+            verdict = "VACUOUS"
+        else:
+            verdict = "PASS"
+
+        payload["verdict"] = verdict
+        payload["passed"] = verdict not in {"FAIL"}
+
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1 if verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_check_document_forensics(args: argparse.Namespace) -> int:
+    import csv
+
+    from meddraft_ai.validation.document_forensics import (
+        AnalysisTimeline,
+        AnalysisTimelineEntry,
+        CleaningRuleEntry,
+        DataCleaningLog,
+        audit_cleaning_log_against_methods,
+        audit_docx_pagination_and_strobe,
+        audit_ethics_and_pii_governance,
+        audit_inline_ranges_and_fractions,
+        audit_reference_retrieval_tiers,
+        audit_request_coverage,
+        diff_markdown_tables,
+        evaluate_signoff_readiness,
+        lint_provenance_and_timeline,
+        quarantine_third_party_text,
+        scan_generic_placeholders,
+        verify_abstract_word_count,
+    )
+
+    try:
+        draft_text = Path(args.draft).read_text(encoding="utf-8-sig") if args.draft else ""
+        payload: dict[str, Any] = {}
+        verdicts: list[str] = []
+
+        if draft_text:
+            rng_res = audit_inline_ranges_and_fractions(draft_text)
+            payload["inline_ranges"] = rng_res
+            verdicts.append(rng_res["verdict"])
+
+            ph_res = scan_generic_placeholders(draft_text)
+            payload["placeholders"] = ph_res
+            verdicts.append(ph_res["verdict"])
+
+            abs_res = verify_abstract_word_count(draft_text, claimed_word_count=args.claimed_abstract_words)
+            payload["abstract_word_count"] = abs_res
+            verdicts.append(abs_res["verdict"])
+
+        if args.baseline and draft_text:
+            base_text = Path(args.baseline).read_text(encoding="utf-8-sig")
+            tbl_res = diff_markdown_tables(
+                base_text,
+                draft_text,
+                claim_byte_identical=bool(args.claim_tables_identical),
+            )
+            payload["table_diff"] = tbl_res
+            verdicts.append(tbl_res["verdict"])
+
+        if args.timeline or draft_text:
+            tl_obj = None
+            if args.timeline:
+                raw_tl = json.loads(Path(args.timeline).read_text(encoding="utf-8-sig"))
+                entries = [
+                    AnalysisTimelineEntry(**e) for e in (raw_tl.get("entries") or [])
+                ]
+                tl_obj = AnalysisTimeline(str(raw_tl.get("data_first_viewed_at") or ""), entries)
+            prov_res = lint_provenance_and_timeline(draft_text, timeline=tl_obj)
+            payload["provenance_timeline"] = prov_res
+            verdicts.append(prov_res["verdict"])
+
+        if args.third_party:
+            tp_text = Path(args.third_party).read_text(encoding="utf-8-sig")
+            tx_msgs: list[str] = []
+            if args.transcript:
+                tx_raw = Path(args.transcript).read_text(encoding="utf-8-sig")
+                try:
+                    loaded_tx = json.loads(tx_raw)
+                    tx_msgs = [str(x) for x in loaded_tx] if isinstance(loaded_tx, list) else [tx_raw]
+                except json.JSONDecodeError:
+                    tx_msgs = tx_raw.splitlines()
+            q_res = quarantine_third_party_text(tp_text, transcript_messages=tx_msgs)
+            payload["third_party_quarantine"] = q_res
+            verdicts.append(q_res["verdict"])
+
+        if args.cleaning_log:
+            raw_cl = json.loads(Path(args.cleaning_log).read_text(encoding="utf-8-sig"))
+            cl_entries = [CleaningRuleEntry(**e) for e in (raw_cl if isinstance(raw_cl, list) else raw_cl.get("entries") or [])]
+            cl_res = audit_cleaning_log_against_methods(DataCleaningLog(cl_entries), draft_text)
+            payload["cleaning_log"] = cl_res
+            verdicts.append(cl_res["verdict"])
+
+        if args.csv:
+            with Path(args.csv).open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                headers = list(reader.fieldnames or [])
+                sample_rows = [row for _, row in zip(range(20), reader)]
+            eth_res = audit_ethics_and_pii_governance(
+                draft_text,
+                csv_headers=headers,
+                csv_sample_rows=sample_rows,
+                pii_irb_covered=bool(args.pii_irb_covered),
+            )
+            payload["ethics_pii"] = eth_res
+            verdicts.append(eth_res["verdict"])
+
+        if args.strobe or args.docx:
+            strobe_text = Path(args.strobe).read_text(encoding="utf-8-sig") if args.strobe else ""
+            st_res = audit_docx_pagination_and_strobe(strobe_text, docx_path=args.docx)
+            payload["docx_strobe"] = st_res
+            verdicts.append(st_res["verdict"])
+
+        if args.request_items and draft_text:
+            req_items = json.loads(Path(args.request_items).read_text(encoding="utf-8-sig"))
+            req_res = audit_request_coverage(req_items, draft_text)
+            payload["request_coverage"] = req_res
+            verdicts.append(req_res["verdict"])
+
+        if args.ref_tiers:
+            ref_items = json.loads(Path(args.ref_tiers).read_text(encoding="utf-8-sig"))
+            rt_res = audit_reference_retrieval_tiers(ref_items)
+            payload["reference_tiers"] = rt_res
+            verdicts.append(rt_res["verdict"])
+
+        if args.open_blockers is not None and draft_text:
+            bp = Path(args.open_blockers)
+            if bp.is_file():
+                b_list = json.loads(bp.read_text(encoding="utf-8-sig"))
+            else:
+                b_list = [x.strip() for x in args.open_blockers.split(",") if x.strip()]
+            sg_res = evaluate_signoff_readiness(draft_text, open_blockers=b_list)
+            payload["signoff"] = sg_res
+            verdicts.append(sg_res["verdict"])
+
+        if not verdicts:
+            raise ValueError("Provide --draft or at least one forensic input file for check-document-forensics.")
+
+        if "FAIL" in verdicts:
+            verdict = "FAIL"
+        elif all(v == "VACUOUS" for v in verdicts):
+            verdict = "VACUOUS"
+        else:
+            verdict = "PASS"
+
+        payload["verdict"] = verdict
+        payload["passed"] = verdict != "FAIL"
+
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1 if verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
 def _run_export_appraisal(args: argparse.Namespace) -> int:
     from meddraft_ai.appraisal.common import AppraisalComparisonReport
     from meddraft_ai.appraisal.inspect_sr import InspectSRStudyResult
@@ -1768,6 +2114,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_check_ledger_math(args)
     if args.command == "triage-audit":
         return _run_triage_audit(args)
+    if args.command == "validate-forensic-schema":
+        return _run_validate_forensic_schema(args)
+    if args.command == "check-observational-forensics":
+        return _run_check_observational_forensics(args)
+    if args.command == "check-document-forensics":
+        return _run_check_document_forensics(args)
     if args.command == "export-appraisal":
         return _run_export_appraisal(args)
     if args.command == "import-rob2-xlsm":
@@ -1788,9 +2140,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "'extract-template', 'appraise', 'cca', 'grade', 'init-project', "
                         "'lint-causal', 'verify-fidelity', 'export-bib', 'viva-check', "
                         "'audit-integrity', 'check-drift', 'check-entity-drift', "
-                        "'check-ledger-math', 'triage-audit', 'export-appraisal', "
-                        "'import-rob2-xlsm', 'compare-appraisal', 'export-grade', "
-                        "or 'prefinalize-gate'."
+                        "'check-ledger-math', 'triage-audit', 'validate-forensic-schema', "
+                        "'check-observational-forensics', 'check-document-forensics', "
+                        "'export-appraisal', 'import-rob2-xlsm', 'compare-appraisal', "
+                        "'export-grade', or 'prefinalize-gate'."
                     )
                 },
                 indent=2,
