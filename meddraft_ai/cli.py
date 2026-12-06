@@ -337,23 +337,59 @@ def build_parser() -> argparse.ArgumentParser:
     viva_parser.add_argument("--out", default=None, help="Optional output file path for viva dossier/report.")
     viva_parser.add_argument("--deterministic-only", action="store_true", help="Run deterministic dossier checks only without calling WRITING_MODEL.")
 
-    # Phase 5A: Manuscript structure, citation-placement, float-order, and claim-linter gate
+    # Phase 5A & 5D: Manuscript structure, citation-placement, float-order, and claim-linter gate
     int_parser = sub.add_parser("audit-integrity", help="Run tri-state manuscript structure, float-order, citation-placement, and claim-lint audit.")
     int_parser.add_argument("--draft", required=True, help="Path to manuscript Markdown file.")
     int_parser.add_argument("--project-dir", default=None, help="Optional project directory for audit_exports/.")
     int_parser.add_argument("--allow-abstract-citations", action="store_true", help="Permit citations inside Abstract.")
     int_parser.add_argument("--execution-id", default="", help="Verified run execution ID backing verification claims.")
     int_parser.add_argument("--audit-dir", default=None, help="Optional audit_exports directory to write JSON/CSV reports.")
+    int_parser.add_argument("--check-order", action="store_true", help="Verify references appear in numerical first-appearance order.")
+    int_parser.add_argument("--check-clusters", action="store_true", help="Flag citation-clustered sentences exceeding --max-refs-per-sentence.")
+    int_parser.add_argument("--max-refs-per-sentence", type=int, default=2, help="Max citations per sentence when --check-clusters is set (default 2).")
+    int_parser.add_argument("--check-placeholders", action="store_true", help="Flag unresolved placeholders ([TBD], [CITE], XX) outside code/references.")
+    int_parser.add_argument("--retired-claims", default=None, help="Optional JSON file of retired/withdrawn claims to scan against draft.")
+    int_parser.add_argument("--ledger", default=None, help="Optional claim_ledger.json path passed to claim linter.")
+    int_parser.add_argument("--read-log", default=None, help="Optional ReadDepthLog JSON path backing 'read in full' claims.")
+    int_parser.add_argument("--baseline", default=None, help="Optional baseline Markdown file to check entity/P-value drift.")
     int_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
 
-    # Phase 5A: Cross-document numeric drift & analysis-set registry gate
-    drift_parser = sub.add_parser("check-drift", help="Detect numeric drift across manuscript/supplement/response/README and check analysis-set boundaries.")
+    # Phase 5A & 5D: Cross-document & single-manuscript numeric drift & analysis-set registry gate
+    drift_parser = sub.add_parser("check-drift", help="Detect numeric drift across documents or within a single manuscript and check analysis-set boundaries.")
     drift_parser.add_argument("--file", action="append", default=[], metavar="LABEL=PATH", help="Document to compare in LABEL=PATH form (repeatable).")
+    drift_parser.add_argument("--single-manuscript", default=None, help="Path to a single Markdown manuscript to split and check cross-section drift.")
+    drift_parser.add_argument("--retired-claims", default=None, help="Optional JSON file of retired claims to scan across sections/files.")
     drift_parser.add_argument("--ledger", default=None, help="Optional claim_ledger.json path.")
     drift_parser.add_argument("--project-dir", default=None, help="Optional project directory for study_spec.json / meta/analysis_sets.json.")
     drift_parser.add_argument("--analysis-sets", default=None, help="Optional JSON file declaring analysis_sets.")
     drift_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
     drift_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
+    # Phase 5D: Pre/post-edit entity & P-value drift gate
+    ent_parser = sub.add_parser("check-entity-drift", help="Verify zero lost or spurious gene/biomarker symbols and P-values between baseline and edited Markdown.")
+    ent_parser.add_argument("--baseline", required=True, help="Path to baseline Markdown file.")
+    ent_parser.add_argument("--edited", required=True, help="Path to edited Markdown file.")
+    ent_parser.add_argument("--ignore", action="append", default=[], help="Entity token to ignore (repeatable).")
+    ent_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    ent_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
+    # Phase 5D: Derived-number recomputation, partition ledger conservation & claim provenance gate
+    lm_parser = sub.add_parser("check-ledger-math", help="Verify derived quantitative formulas, batch partition conservation, and claim provenance.")
+    lm_parser.add_argument("--derived", default=None, help="Optional JSON file of derived-number specs (list or {'specs': [...]}).")
+    lm_parser.add_argument("--partition", default=None, help="Optional JSON file of batch partition spec (declared_total, buckets, expected_ids, ...).")
+    lm_parser.add_argument("--ledger", default=None, help="Optional claim_ledger.json path to validate claim provenance.")
+    lm_parser.add_argument("--retrieved-texts", default=None, help="Optional JSON mapping {id_or_ref: retrieved_text} for quote verification.")
+    lm_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    lm_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
+
+    # Phase 5D: Adversarial sub-agent / reviewer audit reply triage gate
+    ta_parser = sub.add_parser("triage-audit", help="Triage audit replies for dropped IDs, unquoted edits, negative locator gaps, and suspicious error rates.")
+    ta_parser.add_argument("--replies", required=True, help="Path to JSON file containing audit replies (list or {'replies': [...]}).")
+    ta_parser.add_argument("--expected-ids", default=None, help="Optional JSON file or comma-separated list of expected item IDs.")
+    ta_parser.add_argument("--retrieved-texts", default=None, help="Optional JSON mapping {item_id: source_text} for quote matching.")
+    ta_parser.add_argument("--max-confirmed-rate", type=float, default=0.85, help="Sanity ceiling for confirmed-error rate (default 0.85).")
+    ta_parser.add_argument("--out", default=None, help="Optional output JSON report path.")
+    ta_parser.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown.")
 
     # Phase 5B & 5C: RoB 2 / ROBINS-I V2 / INSPECT-SR Workbook, Word Appendix, XLSM Importer & Dual-Reviewer Comparison
     exp_app = sub.add_parser("export-appraisal", help="Export RoB 2 / ROBINS-I V2 / INSPECT-SR .xlsx workbook, .docx appendix, and figures.")
@@ -1058,7 +1094,10 @@ def _run_viva_check(args: argparse.Namespace) -> int:
 
 
 def _run_audit_integrity(args: argparse.Namespace) -> int:
+    from meddraft_ai.core.safe_ops import diff_entities_and_pvalues
+    from meddraft_ai.validation.claim_ledger import ClaimLedger, audit_retired_phrases
     from meddraft_ai.validation.claim_linter import lint_claims
+    from meddraft_ai.validation.forensic_governance import ReadDepthLog
     from meddraft_ai.validation.manuscript_integrity import audit_manuscript_integrity
 
     try:
@@ -1070,23 +1109,54 @@ def _run_audit_integrity(args: argparse.Namespace) -> int:
         integrity = audit_manuscript_integrity(
             draft_text,
             allow_abstract_citations=args.allow_abstract_citations,
+            check_order_of_appearance=args.check_order,
+            check_clusters=args.check_clusters,
+            max_refs_per_sentence=args.max_refs_per_sentence,
+            check_placeholders=args.check_placeholders,
         )
+        ledger = ClaimLedger.load(args.ledger) if getattr(args, "ledger", None) else None
+        read_log = ReadDepthLog.load(args.read_log) if getattr(args, "read_log", None) else None
         claims = lint_claims(
             draft_text,
             execution_id=args.execution_id,
+            ledger=ledger,
             audit_dir=audit_dir,
+            read_log=read_log,
         )
-        verdict = (
-            "FAIL"
-            if (integrity.verdict == "FAIL" or claims.verdict == "FAIL")
-            else ("VACUOUS" if integrity.verdict == "VACUOUS" and claims.verdict == "VACUOUS" else "PASS")
-        )
-        payload = {
+
+        extra_reports: list[dict[str, Any]] = []
+        retired_rep = None
+        if getattr(args, "retired_claims", None):
+            raw_ret = json.loads(Path(args.retired_claims).read_text(encoding="utf-8-sig"))
+            ret_items = raw_ret if isinstance(raw_ret, list) else list(raw_ret.get("retired_claims") or [])
+            retired_rep = audit_retired_phrases(draft_text, ret_items)
+            extra_reports.append(retired_rep.to_dict())
+
+        entity_drift = None
+        if getattr(args, "baseline", None):
+            base_text = Path(args.baseline).read_text(encoding="utf-8-sig")
+            entity_drift = diff_entities_and_pvalues(base_text, draft_text)
+            extra_reports.append(entity_drift.to_dict())
+
+        verdicts = [integrity.verdict, claims.verdict] + [r["verdict"] for r in extra_reports]
+        if "FAIL" in verdicts:
+            verdict = "FAIL"
+        elif all(v == "VACUOUS" for v in verdicts):
+            verdict = "VACUOUS"
+        else:
+            verdict = "PASS"
+
+        payload: dict[str, Any] = {
             "verdict": verdict,
             "passed": verdict != "FAIL",
             "manuscript_integrity": integrity.to_dict(),
             "claim_lint": claims.to_dict(),
         }
+        if retired_rep is not None:
+            payload["retired_claims"] = retired_rep.to_dict()
+        if entity_drift is not None:
+            payload["entity_drift"] = entity_drift.to_dict()
+
         if audit_dir:
             out = Path(audit_dir)
             out.mkdir(parents=True, exist_ok=True)
@@ -1097,7 +1167,12 @@ def _run_audit_integrity(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print(integrity.to_markdown() + "\n" + claims.to_markdown())
+            parts = [integrity.to_markdown(), claims.to_markdown()]
+            if retired_rep is not None:
+                parts.append(retired_rep.to_markdown())
+            if entity_drift is not None:
+                parts.append(f"## Entity Drift Gate\n- **Verdict**: `{entity_drift.verdict}`")
+            print("\n".join(parts))
         return 1 if verdict == "FAIL" else 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
@@ -1110,6 +1185,8 @@ def _run_check_drift(args: argparse.Namespace) -> int:
         ClaimLedger,
         audit_analysis_sets,
         audit_cross_document_drift,
+        audit_retired_phrases,
+        audit_single_manuscript_cross_section_drift,
         load_analysis_sets,
     )
 
@@ -1123,7 +1200,25 @@ def _run_check_drift(args: argparse.Namespace) -> int:
             files[label.strip()] = Path(fpath.strip()).read_text(encoding="utf-8-sig")
 
         ledger = ClaimLedger.load(args.ledger) if args.ledger else None
-        drift = audit_cross_document_drift(files, ledger=ledger)
+        retired_items: list[Any] = []
+        if getattr(args, "retired_claims", None):
+            raw_ret = json.loads(Path(args.retired_claims).read_text(encoding="utf-8-sig"))
+            retired_items = raw_ret if isinstance(raw_ret, list) else list(raw_ret.get("retired_claims") or [])
+
+        retired_report = None
+        if getattr(args, "single_manuscript", None):
+            ms_text = Path(args.single_manuscript).read_text(encoding="utf-8-sig")
+            drift = audit_single_manuscript_cross_section_drift(
+                ms_text,
+                ledger=ledger,
+                retired_claims=retired_items,
+            )
+            if not files:
+                files = {"manuscript": ms_text}
+        else:
+            drift = audit_cross_document_drift(files, ledger=ledger)
+            if retired_items and files:
+                retired_report = audit_retired_phrases(files, retired_items)
 
         analysis_report = None
         registry = None
@@ -1136,22 +1231,25 @@ def _run_check_drift(args: argparse.Namespace) -> int:
         if registry is not None and registry.unanalyzed_items and files:
             analysis_report = audit_analysis_sets(files, registry)
 
-        overall_fail = drift.verdict == "FAIL" or (analysis_report is not None and analysis_report.verdict == "FAIL")
-        overall_verdict = (
-            "FAIL"
-            if overall_fail
-            else (
-                "VACUOUS"
-                if drift.verdict == "VACUOUS" and (analysis_report is None or analysis_report.verdict == "VACUOUS")
-                else "PASS"
-            )
+        overall_fail = (
+            drift.verdict == "FAIL"
+            or (analysis_report is not None and analysis_report.verdict == "FAIL")
+            or (retired_report is not None and retired_report.verdict == "FAIL")
         )
-        payload = {
+        all_vacuous = (
+            drift.verdict == "VACUOUS"
+            and (analysis_report is None or analysis_report.verdict == "VACUOUS")
+            and (retired_report is None or retired_report.verdict == "VACUOUS")
+        )
+        overall_verdict = "FAIL" if overall_fail else ("VACUOUS" if all_vacuous else "PASS")
+        payload: dict[str, Any] = {
             "verdict": overall_verdict,
             "passed": overall_verdict != "FAIL",
             "drift": drift.to_dict(),
             "analysis_sets": analysis_report.to_dict() if analysis_report else None,
         }
+        if retired_report is not None:
+            payload["retired_claims"] = retired_report.to_dict()
         if args.out:
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1159,8 +1257,162 @@ def _run_check_drift(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print(drift.to_markdown())
+            md_parts = [drift.to_markdown()]
+            if retired_report is not None:
+                md_parts.append(retired_report.to_markdown())
+            print("\n".join(md_parts))
         return 1 if overall_verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_check_entity_drift(args: argparse.Namespace) -> int:
+    from meddraft_ai.core.safe_ops import diff_entities_and_pvalues
+
+    try:
+        base_text = Path(args.baseline).read_text(encoding="utf-8-sig")
+        edit_text = Path(args.edited).read_text(encoding="utf-8-sig")
+        report = diff_entities_and_pvalues(
+            base_text,
+            edit_text,
+            ignore_entities=args.ignore or [],
+        )
+        payload = report.to_dict()
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            lines = [
+                "## Entity & P-Value Drift Check",
+                f"- **Verdict**: `{report.verdict}`",
+                f"- **Checked entities**: `{report.checked_entities}`, **Checked P-values**: `{report.checked_pvalues}`",
+                f"- **Lost entities**: {report.lost_entities}",
+                f"- **Spurious entities**: {report.spurious_entities}",
+                f"- **Lost P-values**: {report.lost_pvalues}",
+                f"- **Spurious P-values**: {report.spurious_pvalues}",
+            ]
+            print("\n".join(lines))
+        return 1 if report.verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_check_ledger_math(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.claim_ledger import (
+        ClaimLedger,
+        validate_batch_partition_ledger,
+        validate_claim_provenance,
+        verify_derived_numbers,
+    )
+
+    try:
+        if not args.derived and not args.partition and not args.ledger:
+            raise ValueError("Specify at least one of --derived, --partition, or --ledger.")
+
+        sub_verdicts: list[str] = []
+        payload: dict[str, Any] = {}
+
+        if args.derived:
+            raw_der = json.loads(Path(args.derived).read_text(encoding="utf-8-sig"))
+            specs = raw_der if isinstance(raw_der, list) else list(raw_der.get("specs") or [])
+            der_rep = verify_derived_numbers(specs)
+            payload["derived"] = der_rep
+            sub_verdicts.append(der_rep["verdict"])
+
+        if args.partition:
+            part_spec = json.loads(Path(args.partition).read_text(encoding="utf-8-sig"))
+            part_rep = validate_batch_partition_ledger(
+                declared_total=int(part_spec.get("declared_total", 0)),
+                buckets=part_spec.get("buckets") or {},
+                expected_ids=part_spec.get("expected_ids"),
+                tool_citation_cap=part_spec.get("tool_citation_cap"),
+                schema_items=part_spec.get("schema_items"),
+                id_key=str(part_spec.get("id_key") or "id"),
+            )
+            payload["partition"] = part_rep
+            sub_verdicts.append(part_rep["verdict"])
+
+        if args.ledger:
+            ledger = ClaimLedger.load(args.ledger)
+            ret_texts = (
+                json.loads(Path(args.retrieved_texts).read_text(encoding="utf-8-sig"))
+                if args.retrieved_texts
+                else None
+            )
+            prov_rep = validate_claim_provenance(ledger, retrieved_texts=ret_texts)
+            payload["provenance"] = prov_rep
+            sub_verdicts.append(prov_rep["verdict"])
+
+        if "FAIL" in sub_verdicts:
+            verdict = "FAIL"
+        elif all(v == "VACUOUS" for v in sub_verdicts):
+            verdict = "VACUOUS"
+        else:
+            verdict = "PASS"
+
+        payload["verdict"] = verdict
+        payload["passed"] = verdict != "FAIL"
+
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"## Ledger Math & Provenance Check\n- **Verdict**: `{verdict}`")
+        return 1 if verdict == "FAIL" else 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_triage_audit(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.forensic_governance import triage_audit_replies
+
+    try:
+        raw_rep = json.loads(Path(args.replies).read_text(encoding="utf-8-sig"))
+        replies = raw_rep if isinstance(raw_rep, list) else list(raw_rep.get("replies") or [])
+
+        expected_ids: Optional[list[str]] = None
+        if args.expected_ids:
+            ep = Path(args.expected_ids)
+            if ep.is_file():
+                raw_ids = json.loads(ep.read_text(encoding="utf-8-sig"))
+                expected_ids = (
+                    [str(x) for x in raw_ids]
+                    if isinstance(raw_ids, list)
+                    else [str(x) for x in (raw_ids.get("expected_ids") or [])]
+                )
+            else:
+                expected_ids = [tok.strip() for tok in args.expected_ids.split(",") if tok.strip()]
+
+        ret_texts = (
+            json.loads(Path(args.retrieved_texts).read_text(encoding="utf-8-sig"))
+            if args.retrieved_texts
+            else None
+        )
+        report = triage_audit_replies(
+            replies,
+            expected_ids=expected_ids,
+            retrieved_texts=ret_texts,
+            max_confirmed_rate=args.max_confirmed_rate,
+        )
+        payload = report.to_dict()
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(report.to_markdown())
+        return 1 if report.verdict == "FAIL" else 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
         return 1
@@ -1510,6 +1762,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_audit_integrity(args)
     if args.command == "check-drift":
         return _run_check_drift(args)
+    if args.command == "check-entity-drift":
+        return _run_check_entity_drift(args)
+    if args.command == "check-ledger-math":
+        return _run_check_ledger_math(args)
+    if args.command == "triage-audit":
+        return _run_triage_audit(args)
     if args.command == "export-appraisal":
         return _run_export_appraisal(args)
     if args.command == "import-rob2-xlsm":
@@ -1529,7 +1787,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "Unknown command. Use 'refs', 'sr', 'screen', 'sync-overrides', "
                         "'extract-template', 'appraise', 'cca', 'grade', 'init-project', "
                         "'lint-causal', 'verify-fidelity', 'export-bib', 'viva-check', "
-                        "'audit-integrity', 'check-drift', 'export-appraisal', "
+                        "'audit-integrity', 'check-drift', 'check-entity-drift', "
+                        "'check-ledger-math', 'triage-audit', 'export-appraisal', "
                         "'import-rob2-xlsm', 'compare-appraisal', 'export-grade', "
                         "or 'prefinalize-gate'."
                     )

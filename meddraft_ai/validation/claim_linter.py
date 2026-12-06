@@ -82,6 +82,87 @@ _SIDEDNESS_ONE_RE = re.compile(r"\b(one[\-\s]*sided|one[\-\s]*tailed)\b", re.IGN
 _HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
 _REFERENCES_HEADING_RE = re.compile(r"^(?:References|Bibliography)\b", re.IGNORECASE)
 
+REPORTING_STANDARDS_REGISTRY: dict[str, dict[str, str]] = {
+    "PRISMA": {"type": "reporting_guideline", "full_name": "PRISMA 2020 Statement"},
+    "PRISMA 2020": {"type": "reporting_guideline", "full_name": "PRISMA 2020 Statement"},
+    "PRISMA-ScR": {"type": "reporting_guideline", "full_name": "PRISMA Extension for Scoping Reviews"},
+    "CONSORT": {"type": "reporting_guideline", "full_name": "CONSORT Statement"},
+    "STROBE": {"type": "reporting_guideline", "full_name": "STROBE Statement"},
+    "CARE": {"type": "reporting_guideline", "full_name": "CARE Case Report Guidelines"},
+    "ARRIVE": {"type": "reporting_guideline", "full_name": "ARRIVE Animal Research Guidelines"},
+    "SPIRIT": {"type": "reporting_guideline", "full_name": "SPIRIT Protocol Guidelines"},
+    "STARD": {"type": "reporting_guideline", "full_name": "STARD Diagnostic Accuracy Guidelines"},
+    "TRIPOD": {"type": "reporting_guideline", "full_name": "TRIPOD Prediction Model Guidelines"},
+    "PRIOR": {"type": "reporting_guideline", "full_name": "PRIOR Umbrella Review Guidelines"},
+    "SANRA": {"type": "appraisal_scale", "full_name": "Scale for the Assessment of Narrative Review Articles"},
+    "AMSTAR 2": {"type": "appraisal_scale", "full_name": "A MeaSurement Tool to Assess Systematic Reviews 2"},
+    "RoB 2": {"type": "appraisal_scale", "full_name": "Cochrane Risk of Bias Tool 2.0"},
+    "ROBINS-I": {"type": "appraisal_scale", "full_name": "Risk Of Bias In Non-randomized Studies of Interventions"},
+    "ROBIS": {"type": "appraisal_scale", "full_name": "Risk of Bias in Systematic Reviews"},
+    "NOS": {"type": "appraisal_scale", "full_name": "Newcastle-Ottawa Scale"},
+    "JBI": {"type": "appraisal_scale", "full_name": "Joanna Briggs Institute Critical Appraisal Checklists"},
+    "AGREE II": {"type": "appraisal_scale", "full_name": "Appraisal of Guidelines for Research & Evaluation II"},
+    "INSPECT-SR": {"type": "appraisal_scale", "full_name": "Inspecting Trustworthiness in Systematic Reviews"},
+    "GRADE": {"type": "appraisal_scale", "full_name": "GRADE Certainty of Evidence Framework"},
+}
+
+_NEGATIVE_ABSENCE_RE = re.compile(
+    r"\b(?:"
+    r"appears?\s+nowhere"
+    r"|no\s+(?:study|studies|trial|trials|publication|publications|evidence|data)\s+(?:has|have|was|were|is|are)?\s*(?:ever\s+)?(?:compared|tested|examined|evaluated|measured|reported|investigated|shown|demonstrated)"
+    r"|no\s+(?:TDM|human|mediation|randomized|randomised|clinical|validated|peer[- ]reviewed)\b[^.\n]{0,35}\b(?:trial|trials|study|studies|model|models|assay|assays|neuroimaging|equivalent)"
+    r"|never\s+(?:tested|adjusted|evaluated|studied|measured|reported|verified|published)"
+    r"|no\s+full\s+publication"
+    r"|fabricated"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NEGATIVE_SCOPE_QUALIFIER_RE = re.compile(
+    r"\b(?:"
+    r"identified\s+by\s+this\s+search"
+    r"|in\s+the\s+main\s+text(?:\s+\w+)?\s+retrieved"
+    r"|in\s+(?:the\s+)?records?\s+(?:identified|retrieved|screened)"
+    r"|not\s+found\s+in\s+(?:the\s+)?(?:main\s+text|retrieved|indexed)"
+    r"|no\s+record\s+found\b"
+    r"|searched\s+(?:PubMed|Crossref|MEDLINE|Embase|Cochrane|main\s+text|records)"
+    r"|not\s+confirm(?:ed|able)"
+    r"|unconfirmed\s+in"
+    r"|positive\s+contradict(?:ing|ion)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_APPRAISAL_REPORTING_MISUSE_RE = re.compile(
+    r"\b(?:reporting|manuscript|review)\s+(?:was\s+|were\s+)?(?:conducted\s+|reported\s+)?(?:followed|following|according\s+to|in\s+accordance\s+with|adhered\s+to)\s+(?:the\s+)?(SANRA|AMSTAR\s*2|RoB\s*2|ROBINS-I|ROBIS|NOS|AGREE\s*II|INSPECT-SR|GRADE)\b"
+    r"|\bfollowed\s+(SANRA|AMSTAR\s*2)\s+(?:reporting\s+)?(?:guideline|guidelines|standard|standards|checklist)\b",
+    re.IGNORECASE,
+)
+
+_READ_IN_FULL_RE = re.compile(
+    r"\b(?:"
+    r"read\s+in\s+full"
+    r"|(?:every|all)\s+(?:cited\s+)?sources?\s+(?:was|were)\s+(?:obtained|appraised|read)\s+(?:and\s+\w+\s+)?in\s+(?:its\s+|their\s+)?primary(?:\s+published)?\s+form"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ABSTRACT_ABSOLUTE_RE = re.compile(
+    r"\b(?:no\s+inhibition|complete\s+absence|without\s+exception|never\s+(?:inhibit|occur|observe)|always\s+(?:present|absent)|zero\s+effect|none\s+of\s+the)\b",
+    re.IGNORECASE,
+)
+
+
+def lint_negative_claim_sentence(sentence: str) -> Optional[str]:
+    """Return matched unscoped negative/absence/fabricated phrase if sentence lacks a search-scope clause."""
+    norm = normalize_scientific_text(sentence or "")
+    m = _NEGATIVE_ABSENCE_RE.search(norm)
+    if not m:
+        return None
+    if _NEGATIVE_SCOPE_QUALIFIER_RE.search(norm):
+        return None
+    return m.group(0)
+
 
 @dataclass
 class ClaimLintViolation:
@@ -237,8 +318,11 @@ def lint_claims(
     table_columns: Optional[Mapping[str, Sequence[float]]] = None,
     verified_superlatives: Optional[Iterable[str]] = None,
     audit_dir: Optional[Path | str] = None,
+    read_log: Optional[Any] = None,
+    check_negative_scope: bool = True,
+    check_standards_type: bool = True,
 ) -> ClaimLintReport:
-    """Run verification-language, superlative, overlapping-interval, and sidedness checks."""
+    """Run verification-language, superlative, overlapping-interval, sidedness, and Phase 5D forensic checks."""
     text = normalize_scientific_text(draft_text or "")
     report = ClaimLintReport()
     if not text.strip():
@@ -265,11 +349,20 @@ def lint_claims(
     methods_sidedness = _detect_sidedness("\n".join(methods_lines))
 
     ledger_has_exec = False
+    read_in_full_backed = False
+    abstract_only_records = []
     if ledger is not None:
         ledger_has_exec = any(
             bool((r.execution_id or "").strip()) and r.status in ("COMPUTED", "READ_FROM_SOURCE")
             for r in ledger.records
         )
+        active_recs = ledger.active_records()
+        abstract_only_records = [r for r in active_recs if r.source_level == "abstract"]
+        if active_recs and all(r.source_level == "full_text" for r in active_recs):
+            read_in_full_backed = True
+    if read_log is not None and callable(getattr(read_log, "all_files_read_in_full", None)):
+        if read_log.all_files_read_in_full():
+            read_in_full_backed = True
 
     doi_summary_clean: Optional[bool] = None
     if reference_summary is not None:
@@ -416,6 +509,67 @@ def lint_claims(
                         sent,
                         f"{tm.group(1)} p-value reported without declaring one-sided vs two-sided test.",
                     )
+
+            # Gate E: Unscoped universal negative / absence / fabricated claims (H17, H28, H29, H50)
+            if check_negative_scope:
+                neg_hit = lint_negative_claim_sentence(sent)
+                if neg_hit:
+                    _add_violation(
+                        line_no,
+                        current_section,
+                        "UNSCOPED_NEGATIVE_CLAIM",
+                        neg_hit,
+                        sent,
+                        f"Universal negative or unsupported absence claim ('{neg_hit}') requires an explicit search-scope clause.",
+                    )
+
+            # Gate F: Appraisal scale misclassified as a reporting guideline (H47)
+            if check_standards_type:
+                std_m = _APPRAISAL_REPORTING_MISUSE_RE.search(sent)
+                if std_m:
+                    std_tok = (std_m.group(1) or std_m.group(2) or "").strip()
+                    _add_violation(
+                        line_no,
+                        current_section,
+                        "APPRAISAL_SCALE_AS_REPORTING_STANDARD",
+                        std_tok,
+                        sent,
+                        f"'{std_tok}' is a quality appraisal scale, not a reporting guideline; clarify appraisal vs reporting standards.",
+                    )
+
+            # Gate G: Unbacked 'read in full' / 'every source in primary form' claim (H11, H35)
+            rif_m = _READ_IN_FULL_RE.search(sent)
+            if rif_m:
+                prefix = sent[max(0, rif_m.start() - 32) : rif_m.start()]
+                if not _FUTURE_OR_NEGATED_RE.search(prefix) and not read_in_full_backed:
+                    _add_violation(
+                        line_no,
+                        current_section,
+                        "UNBACKED_READ_IN_FULL",
+                        rif_m.group(0),
+                        sent,
+                        f"Completeness claim ('{rif_m.group(0)}') requires 100% read-depth log or all-full_text evidence ledger backing.",
+                    )
+
+            # Gate H: Abstract-only source cannot support absolute statements (H25)
+            if abstract_only_records:
+                abs_m = _ABSTRACT_ABSOLUTE_RE.search(sent)
+                if abs_m:
+                    sent_low = sent.lower()
+                    for rec in abstract_only_records:
+                        terms = [rec.key] + list(rec.aliases)
+                        ref_hit = (rec.ref_id is not None and re.search(rf"\[{re.escape(str(rec.ref_id))}\]|\b{re.escape(str(rec.ref_id))}\b", sent))
+                        term_hit = any(t.strip() and t.strip().lower() in sent_low for t in terms)
+                        if ref_hit or term_hit:
+                            _add_violation(
+                                line_no,
+                                current_section,
+                                "ABSTRACT_SOURCE_ABSOLUTE",
+                                abs_m.group(0),
+                                sent,
+                                f"Claim '{rec.claim_id}' is verified at source_level='abstract' only, which cannot support absolute claim '{abs_m.group(0)}'.",
+                            )
+                            break
 
     if report.violations:
         report.verdict = "FAIL"

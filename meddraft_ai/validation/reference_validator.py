@@ -150,12 +150,14 @@ class ValidationResult:
     title_similarity: float = 0.0
     verified_title: str = ""
     verified_authors: list[str] = field(default_factory=list)
+    verified_n_authors: int = 0
     verified_year: Optional[int] = None
     verified_doi: str = ""
     verified_journal: str = ""
     verified_volume: str = ""
     verified_issue: str = ""
     verified_pages: str = ""
+    work_type: str = ""
     corrections: list[str] = field(default_factory=list)
     message: str = ""
     query_title: str = ""
@@ -331,6 +333,7 @@ def _query_crossref_by_doi(doi: str) -> Optional[dict]:
             "volume": msg.get("volume", ""),
             "issue": msg.get("issue", ""),
             "pages": msg.get("page", ""),
+            "work_type": str(msg.get("type") or ""),
             "is_retracted": is_ret,
             "is_corrigendum": is_corr,
             "update_notices": notices,
@@ -370,6 +373,7 @@ def _query_crossref_by_title(title: str) -> Optional[dict]:
                     "volume": item.get("volume", ""),
                     "issue": item.get("issue", ""),
                     "pages": item.get("page", ""),
+                    "work_type": str(item.get("type") or ""),
                     "_similarity": sim,
                     "is_retracted": is_ret,
                     "is_corrigendum": is_corr,
@@ -689,12 +693,14 @@ def validate_citation(citation: Citation, cache: dict) -> ValidationResult:
             result.matched_source = paper["source"]
             result.verified_title = paper.get("title", "")
             result.verified_authors = paper.get("authors", [])
+            result.verified_n_authors = len(result.verified_authors)
             result.verified_year = paper.get("year")
             result.verified_doi = paper.get("doi", "")
             result.verified_journal = paper.get("journal", "")
             result.verified_volume = paper.get("volume", "")
             result.verified_issue = paper.get("issue", "")
             result.verified_pages = paper.get("pages", "")
+            result.work_type = str(paper.get("work_type") or "")
             result.is_retracted = bool(paper.get("is_retracted", False))
             result.is_corrigendum = bool(paper.get("is_corrigendum", False))
             result.update_notices = list(paper.get("update_notices") or [])
@@ -732,9 +738,11 @@ def validate_citation(citation: Citation, cache: dict) -> ValidationResult:
                 "title_similarity": result.title_similarity,
                 "verified_title": result.verified_title,
                 "verified_authors": result.verified_authors,
+                "verified_n_authors": result.verified_n_authors,
                 "verified_year": result.verified_year,
                 "verified_doi": result.verified_doi,
                 "verified_journal": result.verified_journal,
+                "work_type": result.work_type,
                 "is_retracted": result.is_retracted,
                 "is_corrigendum": result.is_corrigendum,
                 "update_notices": result.update_notices,
@@ -1329,6 +1337,290 @@ def validate_references(text: str) -> list[dict]:
     from meddraft_ai.extraction.citation_tracker import CitationVerifier
     results = CitationVerifier.extract_and_verify(text)
     return [r.to_dict() for r in results]
+
+
+PREPRINT_DOI_PREFIXES: tuple[str, ...] = (
+    "10.1101/",
+    "10.21203/",
+    "10.20944/",
+    "10.26434/",
+    "10.31219/",
+    "10.31234/",
+    "10.2139/ssrn",
+)
+
+
+def verify_doi_from_entry_only(query_doi: str, reference_entry_text: str) -> bool:
+    """Return True iff normalized ``query_doi`` appears verbatim in the reference entry text."""
+    norm_q = strip_doi_edge(clean_doi(query_doi or "")).strip().lower()
+    if not norm_q:
+        return False
+    entry_low = (reference_entry_text or "").lower()
+    return bool(
+        re.search(
+            rf"(?<![a-z0-9._-]){re.escape(norm_q)}(?![a-z0-9_/;()-]|\.[a-z0-9])",
+            entry_low,
+        )
+    )
+
+
+def audit_bibliographic_identity(
+    entries: Sequence[Mapping[str, Any] | ValidationResult],
+    *,
+    et_al_threshold: int = 6,
+) -> dict[str, Any]:
+    """Audit reference records for H01-H10 defects (duplicates, preprints, et-al errors, collisions, missing fields)."""
+    from meddraft_ai.core.safe_ops import TriStateVerdict
+
+    if not entries:
+        return {
+            "verdict": "VACUOUS",
+            "passed": True,
+            "checked_count": 0,
+            "finding_count": 0,
+            "findings": [],
+        }
+
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(entries):
+        if isinstance(item, ValidationResult):
+            d: dict[str, Any] = {
+                "id": item.citation_id,
+                "raw_text": "",
+                "title": item.query_title or item.verified_title,
+                "verified_title": item.verified_title,
+                "authors": list(item.verified_authors),
+                "verified_authors": list(item.verified_authors),
+                "n_authors": len(item.verified_authors),
+                "verified_n_authors": item.verified_n_authors or len(item.verified_authors),
+                "doi": strip_doi_edge(clean_doi(item.query_doi or item.verified_doi)).lower(),
+                "verified_doi": strip_doi_edge(clean_doi(item.verified_doi)).lower(),
+                "year": item.verified_year,
+                "verified_year": item.verified_year,
+                "volume": item.verified_volume,
+                "pages": item.verified_pages,
+                "work_type": item.work_type,
+                "is_retracted": item.is_retracted,
+                "is_corrigendum": item.is_corrigendum,
+                "has_vol_pages_keys": True,
+            }
+        else:
+            raw_doi = str(item.get("doi") or item.get("query_doi") or "")
+            raw_vdoi = str(item.get("verified_doi") or "")
+            auths = [str(a).strip() for a in (item.get("authors") or []) if str(a).strip()]
+            vauths = [str(a).strip() for a in (item.get("verified_authors") or []) if str(a).strip()]
+            d = {
+                "id": str(item.get("id") or item.get("citation_id") or f"ref_{idx + 1}"),
+                "raw_text": str(item.get("raw_text") or ""),
+                "title": str(item.get("title") or item.get("query_title") or ""),
+                "verified_title": str(item.get("verified_title") or ""),
+                "authors": auths,
+                "verified_authors": vauths,
+                "n_authors": item.get("n_authors"),
+                "verified_n_authors": int(item.get("verified_n_authors") or len(vauths) or 0),
+                "doi": strip_doi_edge(clean_doi(raw_doi)).lower(),
+                "verified_doi": strip_doi_edge(clean_doi(raw_vdoi)).lower(),
+                "year": _safe_int(item.get("year")),
+                "verified_year": _safe_int(item.get("verified_year")),
+                "volume": str(item.get("volume") if item.get("volume") is not None else item.get("verified_volume") or "").strip(),
+                "pages": str(item.get("pages") if item.get("pages") is not None else item.get("verified_pages") or "").strip(),
+                "work_type": str(item.get("work_type") or item.get("type") or "").strip().lower(),
+                "is_retracted": bool(item.get("is_retracted", False)),
+                "is_corrigendum": bool(item.get("is_corrigendum", False)),
+                "has_vol_pages_keys": ("volume" in item or "pages" in item or str(item.get("work_type") or "").lower() == "journal-article"),
+            }
+        normalized.append(d)
+
+    findings: list[dict[str, Any]] = []
+
+    def _add(entry_id: str, code: str, message: str, *, expected: Any = "", found: Any = "") -> None:
+        findings.append(
+            {
+                "citation_id": entry_id,
+                "code": code,
+                "message": message,
+                "expected": expected,
+                "found": found,
+            }
+        )
+
+    # 1. Duplicate DOIs across references
+    doi_owners: dict[str, list[str]] = {}
+    for rec in normalized:
+        eff_doi = rec["verified_doi"] or rec["doi"]
+        if eff_doi:
+            doi_owners.setdefault(eff_doi, []).append(rec["id"])
+    for eff_doi, owners in doi_owners.items():
+        if len(owners) > 1:
+            for oid in owners[1:]:
+                _add(
+                    oid,
+                    "DUPLICATE_DOI",
+                    f"DOI '{eff_doi}' duplicated across multiple reference entries: {owners}.",
+                    expected="unique DOI per reference",
+                    found=owners,
+                )
+
+    # 2. Per-entry bibliographic identity checks
+    for rec in normalized:
+        eid = rec["id"]
+        eff_doi = rec["verified_doi"] or rec["doi"]
+        wtype = rec["work_type"]
+
+        if rec["is_retracted"]:
+            _add(eid, "RETRACTED_REFERENCE", f"Reference '{eid}' is flagged as RETRACTED ({eff_doi or rec['title']}).")
+        if rec["is_corrigendum"]:
+            _add(eid, "CORRIGENDUM_NOTICE", f"Reference '{eid}' has an associated corrigendum/erratum notice.")
+
+        is_preprint = (
+            wtype in {"posted-content", "preprint"}
+            or any(d.startswith(PREPRINT_DOI_PREFIXES) for d in (rec["doi"], rec["verified_doi"]) if d)
+        )
+        if is_preprint:
+            _add(
+                eid,
+                "PREPRINT_DOI_CITED",
+                f"Reference '{eid}' uses a preprint DOI/type ({eff_doi or wtype}) instead of the published journal record.",
+                expected="published journal-article DOI",
+                found=eff_doi or wtype,
+            )
+
+        if rec["doi"] and rec["verified_doi"] and rec["doi"] != rec["verified_doi"]:
+            _add(
+                eid,
+                "DOI_MISMATCH",
+                f"Entry DOI '{rec['doi']}' does not match verified DOI '{rec['verified_doi']}'.",
+                expected=rec["verified_doi"],
+                found=rec["doi"],
+            )
+
+        if rec["title"] and rec["verified_title"]:
+            sim = title_similarity(rec["title"], rec["verified_title"])
+            if sim < TITLE_MATCH_THRESHOLD:
+                _add(
+                    eid,
+                    "TITLE_OR_AUTHOR_MISMATCH",
+                    f"Entry title diverges from verified title (similarity={sim:.2f}).",
+                    expected=rec["verified_title"],
+                    found=rec["title"],
+                )
+
+        if rec["authors"] and rec["verified_authors"]:
+            s_stated = _extract_surname_norm(rec["authors"][0])
+            s_verif = _extract_surname_norm(rec["verified_authors"][0])
+            if s_stated and s_verif and s_stated != s_verif and s_stated not in s_verif.split() and s_verif not in s_stated.split():
+                _add(
+                    eid,
+                    "TITLE_OR_AUTHOR_MISMATCH",
+                    f"First author '{rec['authors'][0]}' does not match verified first author '{rec['verified_authors'][0]}'.",
+                    expected=rec["verified_authors"][0],
+                    found=rec["authors"][0],
+                )
+
+        if rec["year"] and rec["verified_year"] and rec["year"] != rec["verified_year"]:
+            _add(
+                eid,
+                "YEAR_DOI_MISMATCH",
+                f"Cited year {rec['year']} does not match verified publication year {rec['verified_year']}.",
+                expected=rec["verified_year"],
+                found=rec["year"],
+            )
+        elif rec["year"] and eff_doi:
+            dm = re.search(r"[./](19\d{2}|20[0-3]\d)[./-]", eff_doi)
+            if dm:
+                doi_yr = int(dm.group(1))
+                if doi_yr != rec["year"] and abs(doi_yr - rec["year"]) >= 1 and 1990 <= doi_yr <= 2035:
+                    _add(
+                        eid,
+                        "YEAR_DOI_MISMATCH",
+                        f"Cited year {rec['year']} conflicts with embedded DOI year {doi_yr} ({eff_doi}).",
+                        expected=doi_yr,
+                        found=rec["year"],
+                    )
+
+        # et al. rule & author-count check
+        v_n = rec["verified_n_authors"]
+        if v_n > 0:
+            if rec["n_authors"] is not None and int(rec["n_authors"]) != v_n:
+                _add(
+                    eid,
+                    "ET_AL_RULE_VIOLATION",
+                    f"Recorded author count ({rec['n_authors']}) != verified author count ({v_n}).",
+                    expected=v_n,
+                    found=rec["n_authors"],
+                )
+            has_et_al = bool(re.search(r"\bet\s+al\b", rec["raw_text"], re.IGNORECASE))
+            if v_n > et_al_threshold and not has_et_al and len(rec["authors"]) < v_n:
+                _add(
+                    eid,
+                    "ET_AL_RULE_VIOLATION",
+                    f"Paper has {v_n} (> {et_al_threshold}) authors but citation lists {len(rec['authors'])} without 'et al.'.",
+                    expected=f"{v_n} authors or 'et al.'",
+                    found=rec["raw_text"] or len(rec["authors"]),
+                )
+            elif v_n <= et_al_threshold and has_et_al:
+                _add(
+                    eid,
+                    "ET_AL_RULE_VIOLATION",
+                    f"Paper has only {v_n} (<= {et_al_threshold}) authors and should not be truncated with 'et al.'.",
+                    expected=f"full {v_n}-author byline",
+                    found=rec["raw_text"],
+                )
+
+        if rec["has_vol_pages_keys"] and not is_preprint:
+            missing = [f for f in ("volume", "pages") if not rec[f]]
+            if missing:
+                _add(
+                    eid,
+                    "MISSING_REQUIRED_BIB_FIELDS",
+                    f"Journal reference '{eid}' missing required bibliographic field(s): {missing}.",
+                    expected="volume and pages/article number",
+                    found=missing,
+                )
+
+    # 3. Same-first-author byline collision across distinct papers
+    by_first: dict[str, list[dict[str, Any]]] = {}
+    for rec in normalized:
+        auths = rec["authors"]
+        if len(auths) >= 2:
+            first_sur = _extract_surname_norm(auths[0])
+            if first_sur:
+                by_first.setdefault(first_sur, []).append(rec)
+
+    for first_sur, group in by_first.items():
+        if len(group) < 2:
+            continue
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                doi_a, doi_b = a["verified_doi"] or a["doi"], b["verified_doi"] or b["doi"]
+                distinct_papers = bool(doi_a and doi_b and doi_a != doi_b) or (
+                    bool(a["title"] and b["title"]) and title_similarity(a["title"], b["title"]) < 0.70
+                )
+                if not distinct_papers:
+                    continue
+                surs_a = [_extract_surname_norm(x) for x in a["authors"]]
+                surs_b = [_extract_surname_norm(x) for x in b["authors"]]
+                if surs_a == surs_b:
+                    _add(
+                        b["id"],
+                        "SAME_FIRST_AUTHOR_BYLINE_COLLISION",
+                        (
+                            f"Distinct paper '{b['id']}' shares identical full byline {b['authors']} with '{a['id']}' "
+                            f"(first author '{first_sur}'); verify against primary PubMed/Crossref metadata."
+                        ),
+                        expected="distinct paper-specific co-authors",
+                        found=b["authors"],
+                    )
+
+    verdict: TriStateVerdict = "FAIL" if findings else "PASS"
+    return {
+        "verdict": verdict,
+        "passed": verdict != "FAIL",
+        "checked_count": len(normalized),
+        "finding_count": len(findings),
+        "findings": findings,
+    }
 
 
 if __name__ == "__main__":

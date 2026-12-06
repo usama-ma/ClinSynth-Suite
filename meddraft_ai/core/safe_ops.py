@@ -9,10 +9,34 @@ from __future__ import annotations
 
 import csv
 import re
+from collections import Counter
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Literal, Optional
+from typing import Any, Iterable, Literal, Mapping, Optional, Sequence
 
 TriStateVerdict = Literal["PASS", "FAIL", "VACUOUS"]
+
+DEFAULT_BIOMEDICAL_ENTITY_PATTERN = (
+    r"(?<![A-Za-z0-9])("
+    r"CYP\d+[A-Z]\d+(?:\*\d+)?"
+    r"|s?CD\d+"
+    r"|5-HT\d+[A-Z0-9]*"
+    r"|HTR\d+[A-Z0-9]*"
+    r"|NAT\d+"
+    r"|ABC[BG]\d+"
+    r"|UGT\d+[A-Z]\d+(?:\*\d+)?"
+    r"|IDO\d+"
+    r"|PDHA\d+"
+    r"|NDUFV\d+"
+    r"|(?:TPH|Tph)\d+"
+    r"|SLC\d+[A-Z]\d+"
+    r"|HLA-[A-Z]+\*\d+:\d+"
+    r"|[A-Z]{2,}\d+[A-Z0-9]*(?:\*\d+)?"
+    r")(?![A-Za-z0-9])"
+)
+DEFAULT_PVALUE_PATTERN = (
+    r"(?<![A-Za-z0-9])(\*?[Pp]\*?\s*[=<>≤≥]\s*(?:0?\.\d+(?:[eE][+-]?\d+)?|\d+(?:\.\d+)?[eE][+-]?\d+))"
+)
 
 _SUPERSCRIPT_MAP = str.maketrans(
     {
@@ -42,15 +66,36 @@ _BIB_ENTRY_SPLIT_RE = re.compile(r"(?=@\w+\s*\{)")
 _DOI_EXTRACT_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
 
 
-def sub_once(text: str, anchor: str, replacement: str, *, label: str = "") -> str:
+def sub_once(
+    text: str,
+    anchor: str,
+    replacement: str,
+    *,
+    label: str = "",
+    nbsp_tolerant: bool = False,
+) -> str:
     """Replace ``anchor`` with ``replacement`` iff ``anchor`` occurs exactly once.
 
     Raises ``ValueError`` if ``anchor`` is empty, missing (0 matches), or
-    ambiguous (>1 matches), eliminating silent no-op patch bugs.
+    ambiguous (>1 matches), eliminating silent no-op patch bugs. When
+    ``nbsp_tolerant=True``, NBSP/thin/narrow spaces match ASCII spaces.
     """
     if not anchor:
         ctx = f" ({label})" if label else ""
         raise ValueError(f"sub_once anchor must be non-empty{ctx}.")
+    if nbsp_tolerant:
+        norm_anchor = anchor.replace("\u00a0", " ").replace("\u2009", " ").replace("\u202f", " ")
+        parts = norm_anchor.split(" ")
+        pat = re.compile("[ \\u00a0\\u2009\\u202f]".join(re.escape(p) for p in parts))
+        matches = list(pat.finditer(text or ""))
+        count = len(matches)
+        if count != 1:
+            ctx = f" [{label}]" if label else ""
+            raise ValueError(
+                f"sub_once expected exactly 1 match for anchor{ctx}, found {count}: {anchor!r}"
+            )
+        m = matches[0]
+        return text[: m.start()] + replacement + text[m.end() :]
     count = (text or "").count(anchor)
     if count != 1:
         ctx = f" [{label}]" if label else ""
@@ -228,3 +273,158 @@ def safe_remove_reference(
         else:
             kept_lines.append(ln)
     return "".join(kept_lines), removed
+
+
+def _normalize_pvalue_token(raw: str) -> str:
+    cleaned = re.sub(r"\*|\s+", "", raw or "").lower()
+    return re.sub(r"([=<>≤≥])\.", r"\g<1>0.", cleaned)
+
+
+@dataclass
+class EntityDriftReport:
+    """Result of comparing biomedical entities and P-values across a text edit."""
+
+    verdict: TriStateVerdict = "VACUOUS"
+    lost_entities: list[str] = field(default_factory=list)
+    spurious_entities: list[str] = field(default_factory=list)
+    lost_pvalues: list[str] = field(default_factory=list)
+    spurious_pvalues: list[str] = field(default_factory=list)
+    checked_entities: int = 0
+    checked_pvalues: int = 0
+
+    @property
+    def passed(self) -> bool:
+        return self.verdict != "FAIL"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "passed": self.passed,
+        }
+
+
+def diff_entities_and_pvalues(
+    baseline_text: str,
+    edited_text: str,
+    *,
+    extra_entity_patterns: Sequence[str] = (),
+    ignore_entities: Iterable[str] = (),
+) -> EntityDriftReport:
+    """Detect lost or spurious gene/biomarker symbols and P-values after an edit."""
+    norm_base = normalize_scientific_text(baseline_text or "")
+    norm_edit = normalize_scientific_text(edited_text or "")
+    ignored = {str(x).strip().lower() for x in ignore_entities if str(x).strip()}
+
+    ent_regexes = [re.compile(DEFAULT_BIOMEDICAL_ENTITY_PATTERN)]
+    for pat in extra_entity_patterns:
+        if pat and str(pat).strip():
+            ent_regexes.append(re.compile(str(pat)))
+    pval_regex = re.compile(DEFAULT_PVALUE_PATTERN)
+
+    def _extract_entities(text_buf: str) -> Counter[str]:
+        ctr: Counter[str] = Counter()
+        for rx in ent_regexes:
+            for m in rx.finditer(text_buf):
+                tok = (m.group(1) if m.lastindex else m.group(0)).strip()
+                if tok and tok.lower() not in ignored:
+                    ctr[tok] += 1
+        return ctr
+
+    def _extract_pvals(text_buf: str) -> Counter[str]:
+        ctr: Counter[str] = Counter()
+        for m in pval_regex.finditer(text_buf):
+            norm = _normalize_pvalue_token(m.group(1))
+            if norm:
+                ctr[norm] += 1
+        return ctr
+
+    base_ent = _extract_entities(norm_base)
+    edit_ent = _extract_entities(norm_edit)
+    base_p = _extract_pvals(norm_base)
+    edit_p = _extract_pvals(norm_edit)
+
+    lost_ent = sorted((base_ent - edit_ent).elements())
+    spur_ent = sorted((edit_ent - base_ent).elements())
+    lost_p = sorted((base_p - edit_p).elements())
+    spur_p = sorted((edit_p - base_p).elements())
+
+    checked_ent = sum(base_ent.values()) + sum(edit_ent.values())
+    checked_p = sum(base_p.values()) + sum(edit_p.values())
+
+    if lost_ent or spur_ent or lost_p or spur_p:
+        verdict: TriStateVerdict = "FAIL"
+    elif checked_ent == 0 and checked_p == 0:
+        verdict = "VACUOUS"
+    else:
+        verdict = "PASS"
+
+    return EntityDriftReport(
+        verdict=verdict,
+        lost_entities=lost_ent,
+        spurious_entities=spur_ent,
+        lost_pvalues=lost_p,
+        spurious_pvalues=spur_p,
+        checked_entities=checked_ent,
+        checked_pvalues=checked_p,
+    )
+
+
+def _remap_numeric_citation_body(body: str, int_map: Mapping[int, int]) -> str:
+    parts = [p.strip() for p in body.split(",")]
+    remapped: list[str] = []
+    for p in parts:
+        rm = re.match(r"^(\d+)\s*([-–])\s*(\d+)$", p)
+        if rm:
+            a, dash, b = int(rm.group(1)), rm.group(2), int(rm.group(3))
+            if any(k in int_map for k in range(a, b + 1)):
+                vals = [int_map.get(k, k) for k in range(a, b + 1)]
+                if vals and vals == list(range(vals[0], vals[0] + len(vals))):
+                    remapped.append(f"{vals[0]}{dash}{vals[-1]}")
+                else:
+                    remapped.extend(str(v) for v in vals)
+            else:
+                remapped.append(p)
+        elif p.isdigit():
+            n = int(p)
+            remapped.append(str(int_map.get(n, n)))
+        else:
+            remapped.append(p)
+    return ", ".join(remapped)
+
+
+def safe_renumber_citations(
+    text: str,
+    mapping: Mapping[int, int],
+    *,
+    citation_style: Literal["bracket", "superscript"] = "bracket",
+    verify_entity_drift: bool = True,
+) -> str:
+    """Safely renumber explicit numeric citations without ever touching gene digits or P-values.
+
+    Uses single-pass span rewriting on explicit ``[...]`` or ``<sup>...</sup>`` tokens only
+    (so swap mappings such as ``{12: 4, 4: 12}`` never collide), then optionally runs
+    :func:`diff_entities_and_pvalues` to confirm zero entity/P-value corruption.
+    """
+    int_map = {int(k): int(v) for k, v in (mapping or {}).items()}
+    if not int_map:
+        return text or ""
+
+    src = text or ""
+    if citation_style == "bracket":
+        pat = re.compile(r"\[(\d+(?:\s*[-–,]\s*\d+)*)\]")
+        updated = pat.sub(lambda m: f"[{_remap_numeric_citation_body(m.group(1), int_map)}]", src)
+    elif citation_style == "superscript":
+        pat = re.compile(r"<sup>(\d+(?:\s*[-–,]\s*\d+)*)</sup>", re.IGNORECASE)
+        updated = pat.sub(lambda m: f"<sup>{_remap_numeric_citation_body(m.group(1), int_map)}</sup>", src)
+    else:
+        raise ValueError(f"Unsupported citation_style: {citation_style!r}")
+
+    if verify_entity_drift:
+        drift = diff_entities_and_pvalues(src, updated)
+        if not drift.passed:
+            raise ValueError(
+                "Entity/P-value drift detected during citation renumbering: "
+                f"lost_entities={drift.lost_entities}, spurious_entities={drift.spurious_entities}, "
+                f"lost_pvalues={drift.lost_pvalues}, spurious_pvalues={drift.spurious_pvalues}"
+            )
+    return updated

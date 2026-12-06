@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from meddraft_ai.core.safe_ops import TriStateVerdict
 
@@ -53,6 +53,11 @@ _WORD_SPLIT_CITE_RE = re.compile(
 )
 _NESTED_PAREN_CITE_RE = re.compile(
     r"\([^()\n]*\([^()\n]*(?:19|20)\d{2}[a-z]?[^()\n]*\)[^()\n]*\)"
+)
+_DECIMAL_ADJ_CITE_RE = re.compile(
+    r"(?<![A-Za-z0-9/._-])(?:0?\.\d{1,3})\.(\d{1,3})(?=[\s,;)\]]|$)"
+    r"|(?<![A-Za-z0-9/._-])\d+\.\d+(?:\[(\d+(?:\s*[-–,]\s*\d+)*)\]|<sup>(\d+(?:\s*[-–,]\s*\d+)*)</sup>)",
+    re.IGNORECASE,
 )
 _DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
 
@@ -344,6 +349,17 @@ def check_citation_placement(text: str, *, allow_abstract_citations: bool = Fals
                 )
             )
 
+        for dm in _DECIMAL_ADJ_CITE_RE.finditer(raw):
+            cite_tok = dm.group(1) or dm.group(2) or dm.group(3) or ""
+            res.findings.append(
+                IntegrityFinding(
+                    check_name=res.name,
+                    code="DECIMAL_ADJACENT_CITATION",
+                    line_number=ln,
+                    message=f"Citation appears fused directly after decimal number: '{dm.group(0)}' (rewrite with period/space before '[{cite_tok}]').",
+                )
+            )
+
     res.checked_count = citations_seen + (1 if has_abstract else 0)
     res.metrics = {"citations_seen": citations_seen, "has_abstract": has_abstract}
 
@@ -551,6 +567,23 @@ def check_bidirectional_citations(text: str) -> SubCheckResult:
                 )
             )
 
+    # Duplicate DOIs across References
+    seen_dois: dict[str, list[_RefEntry]] = {}
+    for ref in ref_entries:
+        if ref.doi:
+            seen_dois.setdefault(ref.doi.lower(), []).append(ref)
+    for dup_doi, owners in seen_dois.items():
+        if len(owners) > 1:
+            for dup_ref in owners[1:]:
+                res.findings.append(
+                    IntegrityFinding(
+                        check_name=res.name,
+                        code="DUPLICATE_REFERENCE_DOI",
+                        line_number=dup_ref.line_no,
+                        message=f"Duplicate DOI '{dup_doi}' also appears in reference line {owners[0].line_no}.",
+                    )
+                )
+
     # Uncited reference entries
     if ref_entries:
         for i, ref in enumerate(ref_entries):
@@ -568,12 +601,202 @@ def check_bidirectional_citations(text: str) -> SubCheckResult:
     return res
 
 
+def _count_individual_citations(text_line: str) -> list[str]:
+    tokens: list[str] = []
+    for pm in _PARENS_WITH_YEAR_RE.finditer(text_line):
+        for seg in pm.group(1).split(";"):
+            if re.search(r"\b(?:19|20)\d{2}[a-z]?\b", seg):
+                tokens.append(seg.strip())
+    for nm in _NARRATIVE_CITE_RE.finditer(text_line):
+        if nm.group(1).lower() not in {"fig", "figure", "table", "section", "chapter", "in", "on", "at", "by", "for"}:
+            tokens.append(nm.group(0))
+    for bm in _BRACKET_NUM_CITE_RE.finditer(text_line):
+        for part in bm.group(1).split(","):
+            part_s = part.strip()
+            rm = re.match(r"^(\d+)\s*[-–]\s*(\d+)$", part_s)
+            if rm:
+                lo, hi = int(rm.group(1)), int(rm.group(2))
+                for n in range(lo, min(hi + 1, lo + 50)):
+                    tokens.append(f"[{n}]")
+            elif part_s.isdigit():
+                tokens.append(f"[{part_s}]")
+    for km in _PANDOC_KEY_RE.finditer(text_line):
+        tokens.append(f"@{km.group(1)}")
+    return tokens
+
+
+def check_citation_clusters(text: str, *, max_refs_per_sentence: int = 2) -> SubCheckResult:
+    """Flag multi-reference citation clusters (> max_refs_per_sentence) needing clause-level splitting."""
+    res = SubCheckResult(name="citation_clusters")
+    _, body_lines, _ = _split_sections(text or "")
+    sentences_checked = 0
+    for ln, sec, raw in body_lines:
+        stripped = raw.strip()
+        if not stripped or _CAPTION_LINE_RE.match(stripped) or _ABSTRACT_HEADING_RE.match(sec):
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"“(\[])", stripped):
+            s = sent.strip()
+            if not s:
+                continue
+            sentences_checked += 1
+            toks = _count_individual_citations(s)
+            if len(toks) > max_refs_per_sentence:
+                res.findings.append(
+                    IntegrityFinding(
+                        check_name=res.name,
+                        code="CITATION_CLUSTER_OVERLOAD",
+                        line_number=ln,
+                        severity="warning",
+                        message=(
+                            f"Sentence contains {len(toks)} citations (limit={max_refs_per_sentence}: {toks}); "
+                            "split by clause and assign exact study-claim attribution."
+                        ),
+                    )
+                )
+    res.checked_count = sentences_checked
+    res.metrics = {"sentences_checked": sentences_checked, "max_refs_per_sentence": max_refs_per_sentence}
+    if sentences_checked == 0:
+        res.verdict = "VACUOUS"
+    else:
+        res.verdict = "FAIL" if res.findings else "PASS"
+    return res
+
+
+def check_first_appearance_order(text: str) -> SubCheckResult:
+    """Verify numeric bracket citations follow strictly monotonic first-appearance order (1, 2, 3...)."""
+    res = SubCheckResult(name="first_appearance_order")
+    _, body_lines, _ = _split_sections(text or "")
+    max_seen = 0
+    seen_nums: set[int] = set()
+    first_order: list[int] = []
+
+    for ln, _sec, raw in body_lines:
+        if _CAPTION_LINE_RE.match(raw):
+            continue
+        for bm in _BRACKET_NUM_CITE_RE.finditer(raw):
+            for part in bm.group(1).split(","):
+                part_s = part.strip()
+                nums: list[int] = []
+                rm = re.match(r"^(\d+)\s*[-–]\s*(\d+)$", part_s)
+                if rm:
+                    lo, hi = int(rm.group(1)), int(rm.group(2))
+                    if hi >= lo and hi - lo <= 50:
+                        nums = list(range(lo, hi + 1))
+                elif part_s.isdigit():
+                    nums = [int(part_s)]
+                for n in nums:
+                    if n not in seen_nums:
+                        seen_nums.add(n)
+                        first_order.append(n)
+                        if n != max_seen + 1:
+                            res.findings.append(
+                                IntegrityFinding(
+                                    check_name=res.name,
+                                    code="CITATION_OUT_OF_FIRST_APPEARANCE_ORDER",
+                                    line_number=ln,
+                                    message=(
+                                        f"Citation [{n}] first appears after max [{max_seen}] "
+                                        f"(expected [{max_seen + 1}] under strict order-of-appearance numbering)."
+                                    ),
+                                )
+                            )
+                        if n > max_seen:
+                            max_seen = n
+
+    res.checked_count = len(first_order)
+    res.metrics = {"first_appearance_sequence": first_order}
+    if not first_order:
+        res.verdict = "VACUOUS"
+    else:
+        res.verdict = "FAIL" if res.findings else "PASS"
+    return res
+
+
+_PLACEHOLDER_RE = re.compile(
+    r"\[(?:TBD|TBA|TODO|XXX|ORCID|Author\s*\d*|Second\s+Author|First\s+Author|Co-?author\s*\d*|Author\s+Name|Affiliation|INSERT\b[^\]\n]*|PLACEHOLDER[^\]\n]*)\]"
+    r"|\{\{[A-Za-z0-9_.\s-]{2,40}\}\}",
+    re.IGNORECASE,
+)
+
+
+def check_unresolved_placeholders(text: str) -> SubCheckResult:
+    """Detect unresolved author, ORCID, TBD/TODO, or template placeholders blocking final export."""
+    res = SubCheckResult(name="unresolved_placeholders")
+    lines = (text or "").splitlines()
+    for ln, raw in enumerate(lines, start=1):
+        for m in _PLACEHOLDER_RE.finditer(raw):
+            res.findings.append(
+                IntegrityFinding(
+                    check_name=res.name,
+                    code="UNRESOLVED_PLACEHOLDER",
+                    line_number=ln,
+                    message=f"Unresolved placeholder token '{m.group(0)}' blocks final export.",
+                )
+            )
+    res.checked_count = len(lines)
+    if not lines or not (text or "").strip():
+        res.verdict = "VACUOUS"
+    else:
+        res.verdict = "FAIL" if res.findings else "PASS"
+    return res
+
+
+def adjudicate_integrity_findings(
+    report: ManuscriptIntegrityReport,
+    adjudications: Sequence[Any],
+) -> dict[str, Any]:
+    """Preserve raw tool findings verbatim alongside adjudicated dispositions (H37 / Rule 14)."""
+    by_code_or_msg: dict[str, Any] = {}
+    for adj in adjudications or []:
+        if not isinstance(adj, dict):
+            continue
+        code_k = str(adj.get("code") or "").strip()
+        line_k = str(adj.get("line_number") or "").strip()
+        if code_k:
+            by_code_or_msg[f"{code_k}:{line_k}"] = adj
+            if not line_k:
+                by_code_or_msg[code_k] = adj
+
+    adjudicated_list: list[dict[str, Any]] = []
+    remaining_errors = 0
+    for f in report.findings:
+        key_exact = f"{f.code}:{f.line_number or ''}"
+        match = by_code_or_msg.get(key_exact) or by_code_or_msg.get(f.code)
+        disp = str((match or {}).get("disposition") or "unresolved").lower()
+        item = {
+            **f.to_dict(),
+            "disposition": disp,
+            "adjudication_rationale": str((match or {}).get("rationale") or ""),
+        }
+        adjudicated_list.append(item)
+        if disp not in {"false_positive", "waived", "resolved"}:
+            remaining_errors += 1
+
+    adj_verdict: TriStateVerdict = (
+        "FAIL"
+        if remaining_errors > 0
+        else ("VACUOUS" if report.verdict == "VACUOUS" else "PASS")
+    )
+    return {
+        "raw_verdict": report.verdict,
+        "raw_finding_count": len(report.findings),
+        "raw_findings": [f.to_dict() for f in report.findings],
+        "adjudicated_verdict": adj_verdict,
+        "unresolved_count": remaining_errors,
+        "adjudicated_findings": adjudicated_list,
+    }
+
+
 def audit_manuscript_integrity(
     text: str,
     *,
     allow_abstract_citations: bool = False,
+    check_order_of_appearance: bool = False,
+    check_clusters: bool = False,
+    max_refs_per_sentence: int = 2,
+    check_placeholders: bool = False,
 ) -> ManuscriptIntegrityReport:
-    """Run float-order, citation-placement, and bidirectional citation checks with tri-state output."""
+    """Run float-order, citation-placement, bidirectional citation, and optional Phase 5D checks."""
     float_res = check_float_order_and_citations(text)
     place_res = check_citation_placement(text, allow_abstract_citations=allow_abstract_citations)
     bidir_res = check_bidirectional_citations(text)
@@ -583,8 +806,20 @@ def audit_manuscript_integrity(
         place_res.name: place_res,
         bidir_res.name: bidir_res,
     }
+    if check_order_of_appearance:
+        ord_res = check_first_appearance_order(text)
+        checks[ord_res.name] = ord_res
+    if check_clusters:
+        cl_res = check_citation_clusters(text, max_refs_per_sentence=max_refs_per_sentence)
+        checks[cl_res.name] = cl_res
+    if check_placeholders:
+        ph_res = check_unresolved_placeholders(text)
+        checks[ph_res.name] = ph_res
+
     vacuous = [name for name, sub in checks.items() if sub.verdict == "VACUOUS"]
-    all_findings = float_res.findings + place_res.findings + bidir_res.findings
+    all_findings: list[IntegrityFinding] = []
+    for sub in checks.values():
+        all_findings.extend(sub.findings)
 
     if any(sub.verdict == "FAIL" for sub in checks.values()):
         verdict: TriStateVerdict = "FAIL"
