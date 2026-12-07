@@ -77,6 +77,7 @@ REGISTERED_PROMPT_SUBDIRS: List[str] = [
     "strobe-cherries-auditor",
     "prisma-p-auditor",
     "viva-examiner",
+    "journal-venue-profiles",
     # Stage 5 quality gates
     "causal-language-linter",
 ]

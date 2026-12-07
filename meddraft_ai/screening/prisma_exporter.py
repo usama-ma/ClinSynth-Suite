@@ -216,6 +216,7 @@ def export_audit_pack(
     *,
     framework: str = "prisma2020",
     strict: bool = False,
+    include_flow_diagram: bool = False,
 ) -> dict[str, Path]:
     """Export all 8 human-auditable Stage 0 CSVs into ``projects/<study>/audit_exports/``."""
     fw_key = (framework or "prisma2020").strip().lower().replace("-", "_")
@@ -494,7 +495,7 @@ def export_audit_pack(
         prisma_rows,
     )
 
-    return {
+    result: dict[str, Path] = {
         "00_pilot_kappa_report.csv": p00,
         "01_dedup_removed.csv": p01,
         "01b_dedup_manual_check.csv": p01b,
@@ -504,3 +505,16 @@ def export_audit_pack(
         "05_master_screening_ledger.csv": p05,
         "06_prisma2020_ready.csv": p06,
     }
+    if include_flow_diagram:
+        from meddraft_ai.screening.prisma_plot import render_prisma_flow_diagram
+
+        rendered = render_prisma_flow_diagram(
+            stats,
+            out_dir / "prisma_flow_diagram.png",
+            framework=fw_key,
+            formats=("png", "svg"),
+            strict=strict,
+        )
+        for path in rendered:
+            result[path.name] = path
+    return result

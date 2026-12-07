@@ -152,6 +152,10 @@ from .reference_validator import (
     validate_references,
     verify_doi_from_entry_only,
 )
+from .rebuttal_forensics import (
+    audit_and_export_rebuttal,
+    parse_reviewer_comments,
+)
 from .universal_fidelity import (
     UniversalFidelityReport,
     export_fidelity_report,
@@ -300,4 +304,6 @@ __all__ = [
     "verify_ols_power_claim",
     "verify_unaccessible_refs_against_pubmed",
     "verify_universal_fidelity",
+    "audit_and_export_rebuttal",
+    "parse_reviewer_comments",
 ]

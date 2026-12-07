@@ -33,6 +33,17 @@ from .pandoc_bib_exporter import (
     merge_and_deduplicate_entries,
     write_bibtex_file,
 )
+from .equator_exporter import (
+    EQUATOR_GUIDELINE_SPECS,
+    EquatorChecklistRow,
+    audit_and_export_equator_checklist,
+)
+from .submission_packager import (
+    build_submission_package,
+    check_venue_compliance,
+    compile_declarations_and_title_page,
+    load_journal_venue_profile,
+)
 
 __all__ = [
     "export_appraisal_docx",
@@ -63,4 +74,11 @@ __all__ = [
     "make_citation_key",
     "merge_and_deduplicate_entries",
     "write_bibtex_file",
+    "EQUATOR_GUIDELINE_SPECS",
+    "EquatorChecklistRow",
+    "audit_and_export_equator_checklist",
+    "build_submission_package",
+    "check_venue_compliance",
+    "compile_declarations_and_title_page",
+    "load_journal_venue_profile",
 ]

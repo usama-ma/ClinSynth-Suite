@@ -32,6 +32,16 @@ from .safe_ops import (
     safe_renumber_citations,
     sub_once,
 )
+from .frozen_rewrite import (
+    freeze_non_prose_blocks,
+    restore_non_prose_blocks,
+    safe_polish_markdown,
+)
+from .pipeline_conveyor import (
+    assemble_deterministic_review_sections,
+    build_appraisal_inputs_from_extractions,
+    build_extraction_manifest_from_screening_db,
+)
 from .thesis_state import (
     ThesisState,
     ThesisStateManager,
@@ -68,6 +78,12 @@ __all__ = [
     "safe_remove_reference",
     "safe_renumber_citations",
     "sub_once",
+    "freeze_non_prose_blocks",
+    "restore_non_prose_blocks",
+    "safe_polish_markdown",
+    "assemble_deterministic_review_sections",
+    "build_appraisal_inputs_from_extractions",
+    "build_extraction_manifest_from_screening_db",
     "ThesisState",
     "ThesisStateManager",
     "UniversityProfile",

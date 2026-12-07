@@ -5,11 +5,11 @@ CLI Entry Point & Pipeline Orchestrator
 """
 
 import sys
-import os
 import re
 import json
 import logging
 from pathlib import Path
+from typing import Any
 import click
 from rich.console import Console
 from rich.panel import Panel
@@ -19,6 +19,8 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
 
 from meddraft_ai.core.config import get_config
+from meddraft_ai.core.frozen_rewrite import safe_polish_markdown
+from meddraft_ai.core.pipeline_conveyor import assemble_deterministic_review_sections
 from meddraft_ai.core.study_router import StudyRouter
 from meddraft_ai.core.thesis_state import ThesisStateManager, load_university_profile
 from meddraft_ai.search.research_orchestrator import ResearchOrchestrator
@@ -41,9 +43,15 @@ from meddraft_ai.validation.causal_linter import (
     export_causal_lint_report,
     lint_causal_language,
 )
+from meddraft_ai.validation.claim_ledger import audit_single_manuscript_cross_section_drift
 from meddraft_ai.validation.claim_linter import (
     export_claim_lint_report,
     lint_claims,
+)
+from meddraft_ai.validation.document_forensics import (
+    audit_inline_ranges_and_fractions,
+    lint_provenance_and_timeline,
+    scan_generic_placeholders,
 )
 from meddraft_ai.validation.manuscript_integrity import audit_manuscript_integrity
 from meddraft_ai.validation.reference_validator import validate_references
@@ -250,7 +258,12 @@ def run_post_draft_quality_gates(
         f"(violations={len(claim_lint_report.violations)})"
     )
 
-    integrity_report = audit_manuscript_integrity(draft_text)
+    integrity_report = audit_manuscript_integrity(
+        draft_text,
+        check_order_of_appearance=True,
+        check_clusters=True,
+        check_placeholders=True,
+    )
     (out_path / "manuscript_integrity_report.json").write_text(
         json.dumps(integrity_report.to_dict(), indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -260,12 +273,58 @@ def run_post_draft_quality_gates(
         f"(findings={len(integrity_report.findings)}, vacuous={integrity_report.vacuous_checks})"
     )
 
+    cross_drift = audit_single_manuscript_cross_section_drift(draft_text)
+    (out_path / "cross_section_drift_report.json").write_text(
+        json.dumps(cross_drift.to_dict(), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    inline_math = audit_inline_ranges_and_fractions(draft_text)
+    (out_path / "inline_math_report.json").write_text(
+        json.dumps(inline_math, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    placeholder_scan = scan_generic_placeholders(draft_text)
+    (out_path / "placeholder_scan_report.json").write_text(
+        json.dumps(placeholder_scan, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    provenance_lint = lint_provenance_and_timeline(draft_text)
+    (out_path / "provenance_lint_report.json").write_text(
+        json.dumps(provenance_lint, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    inspect_sr_gate: dict[str, Any] = {"verdict": "VACUOUS", "quarantined_studies": []}
+    if project_path and (project_path / "meta" / "inspect_sr_results.json").is_file():
+        try:
+            ins_raw = json.loads(
+                (project_path / "meta" / "inspect_sr_results.json").read_text(encoding="utf-8-sig")
+            )
+            q_ids = [
+                r.get("study_id")
+                for r in (ins_raw.get("results") or [])
+                if isinstance(r, dict) and r.get("status") == "QUARANTINE"
+            ]
+            inspect_sr_gate = {
+                "verdict": "PASS",
+                "quarantined_count": len(q_ids),
+                "quarantined_studies": q_ids,
+            }
+        except Exception:
+            inspect_sr_gate = {"verdict": "VACUOUS", "quarantined_studies": []}
+
     passed = bool(
         fidelity_passed
         and causal_passed
         and not unverified_dois
         and claim_lint_report.verdict != "FAIL"
         and integrity_report.verdict != "FAIL"
+        and cross_drift.verdict != "FAIL"
+        and inline_math.get("verdict") != "FAIL"
+        and placeholder_scan.get("verdict") != "FAIL"
     )
     summary = {
         "phase": phase_label,
@@ -279,6 +338,14 @@ def run_post_draft_quality_gates(
         "claim_lint_violations": len(claim_lint_report.violations),
         "manuscript_integrity_verdict": integrity_report.verdict,
         "manuscript_integrity_findings": len(integrity_report.findings),
+        "cross_section_drift_verdict": cross_drift.verdict,
+        "cross_section_drift_findings": len(cross_drift.findings),
+        "inline_math_verdict": inline_math.get("verdict", "VACUOUS"),
+        "inline_math_findings": len(inline_math.get("findings", [])),
+        "placeholder_scan_verdict": placeholder_scan.get("verdict", "VACUOUS"),
+        "placeholder_scan_count": int(placeholder_scan.get("count", 0)),
+        "provenance_lint_verdict": provenance_lint.get("verdict", "VACUOUS"),
+        "inspect_sr_gate": inspect_sr_gate,
         "verified_references_count": verified_count,
         "unverified_dois": unverified_dois,
         "unverified_dois_count": len(unverified_dois),
@@ -305,6 +372,8 @@ def run_post_draft_quality_gates(
 @click.option("--chapter", default=None, help="Draft and checkpoint a single thesis chapter into thesis_state.json.")
 @click.option("--humanize", is_flag=True, default=False, help="Enable on-demand humanization pass (neutral humanizer_general.md by default unless overridden in study_spec.json).")
 @click.option("--strict-gates", is_flag=True, default=False, help="Fail with exit code 1 if Stage 5 post-humanization quality gates report violations.")
+@click.option("--rollback-on-drift", is_flag=True, default=False, help="Roll back ProofReader/Humanizer rewrites if biomedical entities, P-values, or tables drift.")
+@click.option("--assemble-imrad", is_flag=True, default=False, help="Deterministically assemble grounded IMRAD sections from project meta/ JSON artifacts instead of LLM generation.")
 @click.option("--search-depth", default=10, type=int, help="Number of studies per database to retrieve.")
 @click.option("--citation-style", default="Harvard", type=click.Choice(["Harvard", "Vancouver"]), help="Citation style.")
 @click.option("--output-dir", default="./outputs", help="Output directory path.")
@@ -331,6 +400,8 @@ def main(
     chapter: str,
     humanize: bool,
     strict_gates: bool,
+    rollback_on_drift: bool,
+    assemble_imrad: bool,
     search_depth: int,
     citation_style: str,
     output_dir: str,
@@ -563,7 +634,7 @@ def main(
         )
 
     # --- Step 1: Deep Literature Search (subject to Section-Level Search Lock) ---
-    if allowed_search_secs:
+    if allowed_search_secs and not (assemble_imrad and project_path and project_path.is_dir()):
         console.print("\n[bold blue]Phase 1: Multi-Stage Literature Search[/bold blue]")
         orchestrator = ResearchOrchestrator()
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), transient=True) as progress:
@@ -667,71 +738,80 @@ def main(
         except Exception as e:
             console.print(f"  ⚠️ Could not process data file: {e}")
 
-    # --- Step 4: Core Manuscript Drafting ---
-    console.print("\n[bold blue]Phase 4: Sequential IMRAD Manuscript Drafting[/bold blue]")
-    writer_agent = (
-        SystematicReviewDiscussionSpecialist(study_router=study_router)
-        if sr_mode
-        else CoreWriterSpecialist(study_router=study_router)
-    )
-    thesis_profile = (
-        load_university_profile(project_dir=project_path)
-        if thesis_state_mgr is not None
-        else None
-    )
+    # --- Step 4: Core Manuscript Drafting (or Deterministic IMRAD Assembly) ---
+    if assemble_imrad and project_path and project_path.is_dir():
+        console.print("\n[bold blue]Phase 4: Deterministic IMRAD Assembly from Verified meta/ Artifacts[/bold blue]")
+        assembled = assemble_deterministic_review_sections(project_path, title=topic or "Systematic Review and Meta-Analysis")
+        full_draft = assembled["markdown"]
+        discussion_text = assembled["sections"].get("Discussion", "")
+        console.print(
+            f"  Assembled deterministic IMRAD draft using {len(assembled['artifacts_used'])} meta/ artifact(s)."
+        )
+    else:
+        console.print("\n[bold blue]Phase 4: Sequential IMRAD Manuscript Drafting[/bold blue]")
+        writer_agent = (
+            SystematicReviewDiscussionSpecialist(study_router=study_router)
+            if sr_mode
+            else CoreWriterSpecialist(study_router=study_router)
+        )
+        thesis_profile = (
+            load_university_profile(project_dir=project_path)
+            if thesis_state_mgr is not None
+            else None
+        )
 
-    manuscript_draft_parts = [f"# {topic.title()}\n"]
-    discussion_text = ""
+        manuscript_draft_parts = [f"# {topic.title()}\n"]
+        discussion_text = ""
 
-    for sec in section_list:
-        console.print(f"  Drafting section: [yellow]{sec}[/yellow]...")
-        if sec.lower() == "results" and stats_narrative:
-            sec_text = stats_narrative
-            manuscript_draft_parts.append(f"## {sec}\n\n{sec_text}\n")
-        else:
-            sec_evidence = (
-                f"Synthesize the following verified literature evidence:\n{evidence_summary}\n"
-                if study_router.is_web_search_allowed(sec)
-                else "Section-Level Search Lock active: draft strictly from local project/data evidence without external search results.\n"
-            )
-            thesis_ctx_parts: list[str] = []
-            if thesis_profile is not None:
-                thesis_ctx_parts.append(thesis_profile.render_prompt_context(chapter or sec))
-            if thesis_state_mgr is not None:
-                thesis_ctx_parts.append(thesis_state_mgr.to_prompt_context())
-            thesis_ctx = ("\n" + "\n\n".join(thesis_ctx_parts) + "\n") if thesis_ctx_parts else ""
-            prompt = (
-                f"Draft the '{sec}' section for a medical {study_router.spec.study_type} "
-                f"({study_router.spec.reporting_guideline}) on the topic: '{topic}'.\n"
-                f"Use citation style: {citation_style}.\n"
-                "Use the project files below as the authoritative source for study design, results, notes, and supplied references. "
-                "Do not invent data, references, or missing protocol details. For Discussion, answer the research question first, "
-                "compare agreeing and conflicting studies, address heterogeneity and limitations, and use the exact required ending "
-                "headers: ## Summary, ## Summary of results, ## Conclusions, ## Limitations, ## Recommendations, ## References.\n"
-                f"{sec_evidence}"
-                f"{thesis_ctx}"
-                f"PROJECT MATERIALS:\n{project_context}"
-            )
-            if sr_mode:
-                prompt += SR_DISCUSSION_DIRECTIVE
-                if evidence_manifest:
-                    prompt += f"\n\nWORKSPACE EVIDENCE INVENTORY (Step 0 proof):\n{evidence_manifest}"
-                if tabular_evidence:
-                    prompt += f"\n\nPOOLED / TABULAR EVIDENCE FILES:\n{tabular_evidence}"
-
-            if sr_mode and sec.lower() == "discussion":
-                sec_text = writer_agent.draft(prompt)
-                discussion_text = sec_text
+        for sec in section_list:
+            console.print(f"  Drafting section: [yellow]{sec}[/yellow]...")
+            if sec.lower() == "results" and stats_narrative:
+                sec_text = stats_narrative
+                manuscript_draft_parts.append(f"## {sec}\n\n{sec_text}\n")
             else:
-                sec_text = writer_agent.execute(prompt)
-            manuscript_draft_parts.append(f"## {sec}\n\n{sec_text}\n")
+                sec_evidence = (
+                    f"Synthesize the following verified literature evidence:\n{evidence_summary}\n"
+                    if study_router.is_web_search_allowed(sec)
+                    else "Section-Level Search Lock active: draft strictly from local project/data evidence without external search results.\n"
+                )
+                thesis_ctx_parts: list[str] = []
+                if thesis_profile is not None:
+                    thesis_ctx_parts.append(thesis_profile.render_prompt_context(chapter or sec))
+                if thesis_state_mgr is not None:
+                    thesis_ctx_parts.append(thesis_state_mgr.to_prompt_context())
+                thesis_ctx = ("\n" + "\n\n".join(thesis_ctx_parts) + "\n") if thesis_ctx_parts else ""
+                prompt = (
+                    f"Draft the '{sec}' section for a medical {study_router.spec.study_type} "
+                    f"({study_router.spec.reporting_guideline}) on the topic: '{topic}'.\n"
+                    f"Use citation style: {citation_style}.\n"
+                    "Use the project files below as the authoritative source for study design, results, notes, and supplied references. "
+                    "Do not invent data, references, or missing protocol details. For Discussion, answer the research question first, "
+                    "compare agreeing and conflicting studies, address heterogeneity and limitations, and use the exact required ending "
+                    "headers: ## Summary, ## Summary of results, ## Conclusions, ## Limitations, ## Recommendations, ## References.\n"
+                    f"{sec_evidence}"
+                    f"{thesis_ctx}"
+                    f"PROJECT MATERIALS:\n{project_context}"
+                )
+                if sr_mode:
+                    prompt += SR_DISCUSSION_DIRECTIVE
+                    if evidence_manifest:
+                        prompt += f"\n\nWORKSPACE EVIDENCE INVENTORY (Step 0 proof):\n{evidence_manifest}"
+                    if tabular_evidence:
+                        prompt += f"\n\nPOOLED / TABULAR EVIDENCE FILES:\n{tabular_evidence}"
 
-        if thesis_state_mgr is not None and chapter:
-            consistency_warnings = thesis_state_mgr.check_consistency(sec, sec_text)
-            for warn in consistency_warnings:
-                console.print(f"  [yellow]Thesis consistency warning: {warn}[/yellow]")
+                if sr_mode and sec.lower() == "discussion":
+                    sec_text = writer_agent.draft(prompt)
+                    discussion_text = sec_text
+                else:
+                    sec_text = writer_agent.execute(prompt)
+                manuscript_draft_parts.append(f"## {sec}\n\n{sec_text}\n")
 
-    full_draft = "\n".join(manuscript_draft_parts)
+            if thesis_state_mgr is not None and chapter:
+                consistency_warnings = thesis_state_mgr.check_consistency(sec, sec_text)
+                for warn in consistency_warnings:
+                    console.print(f"  [yellow]Thesis consistency warning: {warn}[/yellow]")
+
+        full_draft = "\n".join(manuscript_draft_parts)
 
     # --- Step 4b: SR/MA Discussion quality gate (deterministic) ---
     sr_audit = None
@@ -770,20 +850,36 @@ def main(
     # --- Step 5: Proofreading & Scientific Prose Audit ---
     console.print("\n[bold blue]Phase 5: Scientific Prose Audit (5-Pass SciWrite)[/bold blue]")
     proofreader = ProofReaderSpecialist(study_router=study_router)
-    proof_prompt = (
-        "Audit and polish this manuscript draft for active voice, clarity, and "
-        f"keyword consistency:\n\n{full_draft}"
-    )
+    sr_gate_suffix = ""
     if sr_audit and sr_audit.errors:
         gate_lines = "\n".join(
             f"- {finding.code}: {finding.message}" for finding in sr_audit.errors
         )
-        proof_prompt += (
+        sr_gate_suffix = (
             "\n\nThis is a systematic-review Discussion. Resolve these skill-gate errors "
             "without changing any number, statistic, or citation, and without adding new claims:\n"
             f"{gate_lines}"
         )
-    full_draft = proofreader.execute(proof_prompt)
+
+    def _proofread_with_prompt(frozen_text: str) -> str:
+        prompt_txt = (
+            "Audit and polish this manuscript draft for active voice, clarity, and "
+            f"keyword consistency:\n\n{frozen_text}{sr_gate_suffix}"
+        )
+        return proofreader.execute(prompt_txt)
+
+    proof_polish = safe_polish_markdown(
+        full_draft,
+        _proofread_with_prompt,
+        rollback_on_drift=rollback_on_drift,
+    )
+    full_draft = proof_polish["final_text"]
+    (out_path / "polish_proofreader_report.json").write_text(
+        json.dumps(proof_polish, indent=2, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    if proof_polish["rolled_back"]:
+        console.print(f"  [yellow]⚠ Proofreader rolled back due to drift: {proof_polish['rollback_reason']}[/yellow]")
 
     # --- Step 6 & 7: On-Demand Humanization + Hard Post-Humanization Quality Gate ---
     # Stage 5 verification (universal numeric fidelity + causal lint + live DOI/PMID
@@ -794,7 +890,18 @@ def main(
             f"\n[bold blue]Phase 7: On-Demand Humanization Pass ({study_router.spec.humanizer_profile})[/bold blue]"
         )
         humanizer = HumanizerSpecialist(study_router=study_router)
-        full_draft = humanizer.humanize(full_draft)
+        hum_polish = safe_polish_markdown(
+            full_draft,
+            humanizer.humanize,
+            rollback_on_drift=rollback_on_drift,
+        )
+        full_draft = hum_polish["final_text"]
+        (out_path / "polish_humanizer_report.json").write_text(
+            json.dumps(hum_polish, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+        if hum_polish["rolled_back"]:
+            console.print(f"  [yellow]⚠ Humanizer rolled back due to drift: {hum_polish['rollback_reason']}[/yellow]")
         gate_result = run_post_draft_quality_gates(
             full_draft,
             study_router=study_router,

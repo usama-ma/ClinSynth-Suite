@@ -1,0 +1,22 @@
+profile_id: plos_bmc_open
+display_name: "PLOS / BMC Open-Access Health Research"
+citation_style: Vancouver
+abstract_style: structured
+abstract_words_max: 300
+manuscript_words_max: 6500
+tables_figures_max: 10
+references_max: 100
+required_sections:
+  - Abstract
+  - Introduction
+  - Methods
+  - Results
+  - Discussion
+  - References
+required_declarations:
+  - funding
+  - competing_interests
+  - ethics_irb
+  - data_availability
+  - author_contributions
+notes: "Broad open-access venues (PLOS ONE, BMC Medicine, Systematic Reviews) permitting complete protocol-to-sensitivity reporting in main text."

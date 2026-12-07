@@ -1,0 +1,23 @@
+profile_id: general_medical_jama_lancet
+display_name: "General Medical Journal (JAMA / Lancet / Annals style)"
+citation_style: Vancouver
+abstract_style: structured
+abstract_words_max: 350
+manuscript_words_max: 3500
+tables_figures_max: 5
+references_max: 50
+required_sections:
+  - Abstract
+  - Introduction
+  - Methods
+  - Results
+  - Discussion
+  - References
+required_declarations:
+  - funding
+  - competing_interests
+  - ethics_irb
+  - data_availability
+  - author_contributions
+  - registration
+notes: "High-impact general clinical venues prioritize concise Main Text (<=3500 words) with extended tables/PRISMA/RoB plots placed cleanly in Supplementary Materials."

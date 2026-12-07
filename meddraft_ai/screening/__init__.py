@@ -45,6 +45,7 @@ from .prisma_exporter import (
     compute_prisma_stats,
     export_audit_pack,
 )
+from .prisma_plot import render_prisma_flow_diagram
 from .audit_sync import (
     SyncReport,
     sync_audit_directory,
@@ -89,6 +90,7 @@ __all__ = [
     "assert_prisma_balance",
     "compute_prisma_stats",
     "export_audit_pack",
+    "render_prisma_flow_diagram",
     "SyncReport",
     "sync_csv_file",
     "sync_audit_directory",

@@ -236,6 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
     scr_audit.add_argument("--audit-dir", required=True, help="Target audit_exports directory.")
     scr_audit.add_argument("--framework", default="prisma2020", choices=["prisma2020", "prisma_scr", "prior"])
     scr_audit.add_argument("--strict", action="store_true", help="Require zero pending T/A and full-text records.")
+    scr_audit.add_argument("--render-diagram", action="store_true", help="Also render 300-DPI PNG and vector SVG PRISMA flow diagrams.")
 
     scr_sync = scr_sub.add_parser("sync-overrides", help="Ingest human edits from audit CSVs back into screening.db.")
     scr_sync.add_argument("--db", required=True, help="Path to screening.db.")
@@ -266,6 +267,8 @@ def build_parser() -> argparse.ArgumentParser:
     ext_parser.add_argument("--studies-json", default=None, help="JSON file listing [{study_id, pdf_path}].")
     ext_parser.add_argument("--max-concurrency", type=int, default=None, help="Max concurrent EXTRACTION_MODEL calls (default 5).")
     ext_parser.add_argument("--force-reparse", action="store_true", help="Bypass SHA-256 PDF parse cache.")
+    ext_parser.add_argument("--include-supplements", action="store_true", help="Discover and merge per-study supplements, errata, and registry JSONs into cached parses.")
+    ext_parser.add_argument("--bundle-dir", default=None, help="Optional root directory for multi-file study bundles.")
 
     # Stage 2: Hybrid trustworthiness & critical appraisal tools
     app_parser = sub.add_parser("appraise", help="Run Stage 2 trustworthiness or critical appraisal tools.")
@@ -461,6 +464,67 @@ def build_parser() -> argparse.ArgumentParser:
     pre_gate.add_argument("--meta-analysis-pending", action="store_true", help="Skip Check 4.7 post-meta-analysis re-check requirement if pooling has not run yet.")
     pre_gate.add_argument("--conflicts-json", action="append", default=[], help="Comparison report JSON path to check for unresolved conflicts (repeatable).")
 
+    # Phase 6: Deterministic Pooling, Observational SAP Analyzer, Conveyor, Plots, EQUATOR, Packaging, Rebuttal
+    pool_p = sub.add_parser("pool-meta", help="Run fixed/random meta-analysis pooling (OR/RR/HR/RD/MD/SMD) and render forest/funnel plots.")
+    pool_p.add_argument("--input-json", required=True, help="JSON list or {outcomes: [...]} of MetaOutcomeSpec specs.")
+    pool_p.add_argument("--project-dir", required=True, help="Project directory for meta/, audit_exports/, and outputs/figures/.")
+    pool_p.add_argument("--no-plots", action="store_true", help="Skip 300-DPI forest/funnel plot generation.")
+
+    sap_p = sub.add_parser("analyze-dataset", help="Run deterministic SAP-driven raw CSV analysis (Table 1, Cronbach alpha, OLS/Logistic/Firth/Poisson).")
+    sap_p.add_argument("--csv", required=True, help="Input raw CSV dataset path.")
+    sap_p.add_argument("--sap-json", required=True, help="JSON or YAML Statistical Analysis Plan (SAP) specification.")
+    sap_p.add_argument("--project-dir", default=None, help="Optional project directory to write meta/stats.json and audit tables.")
+    sap_p.add_argument("--out", default=None, help="Optional output JSON bundle path.")
+
+    conv_p = sub.add_parser("conveyor", help="Deterministic cross-stage data conveyor between Screening, Extraction, Appraisal, and IMRAD Assembly.")
+    conv_sub = conv_p.add_subparsers(dest="conveyor_command")
+    conv_s2e = conv_sub.add_parser("screening-to-extraction", help="Export INCLUDED studies from screening.db to extraction manifest.")
+    conv_s2e.add_argument("--db", required=True, help="Path to screening.db.")
+    conv_s2e.add_argument("--out", required=True, help="Output manifest JSON path.")
+    conv_s2e.add_argument("--bundle-dir", default=None, help="Optional study evidence bundle directory.")
+
+    conv_e2a = conv_sub.add_parser("extraction-to-appraisal", help="Convert extracted_studies.json into RoB 2 / ROBINS-I V2 / INSPECT-SR inputs.")
+    conv_e2a.add_argument("--extracted-json", required=True, help="Path to meta/extracted_studies.json.")
+    conv_e2a.add_argument("--out-dir", required=True, help="Directory for appraisal_inputs.json.")
+    conv_e2a.add_argument("--study-design", default="auto", choices=["auto", "rct", "nrsi"])
+    conv_e2a.add_argument("--outcome", default="Primary Outcome")
+
+    conv_asm = conv_sub.add_parser("assemble-imrad", help="Deterministically assemble grounded IMRAD draft from verified meta/ artifacts.")
+    conv_asm.add_argument("--project-dir", required=True, help="Project directory containing meta/ JSON files.")
+    conv_asm.add_argument("--out", default=None, help="Optional output Markdown path.")
+    conv_asm.add_argument("--title", default="Systematic Review and Meta-Analysis Manuscript")
+
+    pp_p = sub.add_parser("export-prisma-diagram", help="Render PRISMA 2020, PRISMA-ScR, or PRIOR flow diagram in 300-DPI PNG/SVG.")
+    pp_p.add_argument("--db", default=None, help="Path to screening.db.")
+    pp_p.add_argument("--stats-json", default=None, help="Path to PRISMA stats JSON (alternative to --db).")
+    pp_p.add_argument("--out", required=True, help="Output image path (stem used for --formats).")
+    pp_p.add_argument("--framework", default="prisma2020", choices=["prisma2020", "prisma_scr", "prior"])
+    pp_p.add_argument("--formats", default="png,svg", help="Comma-separated output formats (e.g. png,svg).")
+    pp_p.add_argument("--strict", action="store_true")
+
+    chk_p = sub.add_parser("export-checklist", help="Audit manuscript section coverage and export EQUATOR checklist (JSON/CSV/DOCX).")
+    chk_p.add_argument("--manuscript", required=True, help="Path to manuscript Markdown file.")
+    chk_p.add_argument("--guideline", default="PRISMA_2020", choices=["PRISMA_2020", "PRIOR", "PRISMA_SCR", "SANRA", "STROBE", "STROBE_CHERRIES"])
+    chk_p.add_argument("--out-dir", required=True, help="Output directory for checklist files.")
+    chk_p.add_argument("--pdf-pages-json", default=None, help="Optional compiled PDF page map JSON.")
+
+    pkg_p = sub.add_parser("package-submission", help="Check journal venue caps, compile Title Page & Declarations, and build SHA-256 submission bundle.")
+    pkg_p.add_argument("--project-dir", required=True, help="Project directory with study_spec.json and meta/ figures.")
+    pkg_p.add_argument("--manuscript", required=True, help="Path to final manuscript file.")
+    pkg_p.add_argument("--out-dir", required=True, help="Parent directory for submission_package/.")
+    pkg_p.add_argument("--venue", default="general_medical_jama_lancet", help="Shipped profile ID or custom YAML path.")
+    pkg_p.add_argument("--guideline", default=None, help="Optional EQUATOR guideline override.")
+    pkg_p.add_argument("--authors-json", default=None, help="Optional authors metadata JSON.")
+    pkg_p.add_argument("--extra-file", action="append", default=[], help="Extra artifact path to bundle (repeatable).")
+    pkg_p.add_argument("--strict-compliance", action="store_true", help="Exit 1 if venue compliance fails.")
+
+    reb_p = sub.add_parser("rebuttal-audit", help="Audit peer-review rebuttal coverage + diff-verified quoted edits and export MD/DOCX/JSON.")
+    reb_p.add_argument("--comments", required=True, help="Raw reviewer comments file.")
+    reb_p.add_argument("--responses", required=True, help="Structured author responses JSON file.")
+    reb_p.add_argument("--baseline", required=True, help="Baseline manuscript Markdown file.")
+    reb_p.add_argument("--revised", required=True, help="Revised manuscript Markdown file.")
+    reb_p.add_argument("--out-dir", default=None, help="Optional output directory for rebuttal_letter.md/.docx/rebuttal_audit.json.")
+
     return parser
 
 
@@ -552,6 +616,8 @@ def _run_extract_template(args: argparse.Namespace) -> int:
             items,
             max_concurrency=args.max_concurrency,
             force_reparse=args.force_reparse,
+            include_supplements=bool(getattr(args, "include_supplements", False)),
+            bundle_dir=getattr(args, "bundle_dir", None),
         )
         meta_path = save_extracted_studies_meta(results, proj / "meta" / "extracted_studies.json")
         csv_path = export_extraction_review_csv(
@@ -881,6 +947,7 @@ def _run_screen(args: argparse.Namespace) -> int:
                 args.audit_dir,
                 framework=args.framework,
                 strict=args.strict,
+                include_flow_diagram=bool(getattr(args, "render_diagram", False)),
             )
             print(json.dumps({"success": True, "files": {k: str(v) for k, v in paths.items()}}, indent=2))
             return 0
@@ -2064,6 +2131,170 @@ def _run_prefinalize_gate(args: argparse.Namespace) -> int:
         return 1
 
 
+def _run_pool_meta(args: argparse.Namespace) -> int:
+    from meddraft_ai.synthesis.meta_pooling import run_project_meta_pooling
+
+    try:
+        raw = json.loads(Path(args.input_json).read_text(encoding="utf-8-sig"))
+        specs = raw if isinstance(raw, list) else (raw.get("outcomes") or [raw])
+        out = run_project_meta_pooling(specs, args.project_dir, render_plots=not bool(args.no_plots))
+        print(json.dumps({"success": True, **out}, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_analyze_dataset(args: argparse.Namespace) -> int:
+    import yaml
+    from meddraft_ai.synthesis.sap_analyzer import run_sap_analysis
+
+    try:
+        sap_p = Path(args.sap_json)
+        raw_txt = sap_p.read_text(encoding="utf-8-sig")
+        sap_spec = yaml.safe_load(raw_txt) if sap_p.suffix.lower() in {".yaml", ".yml"} else json.loads(raw_txt)
+        res = run_sap_analysis(args.csv, sap_spec, project_dir=args.project_dir)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps({"success": True, **res}, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_conveyor(args: argparse.Namespace) -> int:
+    from meddraft_ai.core.pipeline_conveyor import (
+        assemble_deterministic_review_sections,
+        build_appraisal_inputs_from_extractions,
+        build_extraction_manifest_from_screening_db,
+    )
+
+    try:
+        cmd = getattr(args, "conveyor_command", None)
+        if cmd == "screening-to-extraction":
+            res = build_extraction_manifest_from_screening_db(
+                args.db,
+                args.out,
+                bundle_root=args.bundle_dir,
+            )
+            print(json.dumps({"success": True, **res}, indent=2, ensure_ascii=False))
+            return 0
+        if cmd == "extraction-to-appraisal":
+            res = build_appraisal_inputs_from_extractions(
+                args.extracted_json,
+                study_design=args.study_design,
+                outcome=args.outcome,
+                output_dir=args.out_dir,
+            )
+            print(json.dumps({"success": True, **res}, indent=2, ensure_ascii=False))
+            return 0
+        if cmd == "assemble-imrad":
+            res = assemble_deterministic_review_sections(
+                args.project_dir,
+                output_path=args.out,
+                title=args.title,
+            )
+            print(json.dumps({"success": True, **res}, indent=2, ensure_ascii=False))
+            return 0
+        print(json.dumps({"error": "No conveyor subcommand given. Use screening-to-extraction, extraction-to-appraisal, or assemble-imrad."}, indent=2))
+        return 1
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_export_prisma_diagram(args: argparse.Namespace) -> int:
+    from meddraft_ai.screening.db import ScreeningDB
+    from meddraft_ai.screening.prisma_plot import render_prisma_flow_diagram
+
+    try:
+        if not args.db and not args.stats_json:
+            raise ValueError("Specify either --db or --stats-json.")
+        src: Any = (
+            ScreeningDB(args.db)
+            if args.db
+            else json.loads(Path(args.stats_json).read_text(encoding="utf-8-sig"))
+        )
+        fmts = [f.strip() for f in str(args.formats).split(",") if f.strip()]
+        written = render_prisma_flow_diagram(
+            src,
+            args.out,
+            framework=args.framework,
+            formats=fmts or ("png", "svg"),
+            strict=bool(args.strict),
+        )
+        print(json.dumps({"success": True, "files": [str(p) for p in written]}, indent=2))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_export_checklist(args: argparse.Namespace) -> int:
+    from meddraft_ai.export.equator_exporter import audit_and_export_equator_checklist
+
+    try:
+        pages = None
+        if args.pdf_pages_json:
+            pages = json.loads(Path(args.pdf_pages_json).read_text(encoding="utf-8-sig"))
+        res = audit_and_export_equator_checklist(
+            args.manuscript,
+            guideline=args.guideline,
+            output_dir=args.out_dir,
+            final_pdf_pages=pages,
+        )
+        print(json.dumps({"success": True, **res}, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_package_submission(args: argparse.Namespace) -> int:
+    from meddraft_ai.export.submission_packager import build_submission_package
+
+    try:
+        authors = []
+        if args.authors_json:
+            authors = json.loads(Path(args.authors_json).read_text(encoding="utf-8-sig"))
+        res = build_submission_package(
+            args.project_dir,
+            args.manuscript,
+            output_dir=args.out_dir,
+            profile_name=args.venue,
+            extra_files=args.extra_file or (),
+            equator_guideline=args.guideline,
+            authors=authors,
+            require_clean_compliance=bool(args.strict_compliance),
+        )
+        print(json.dumps({"success": True, **res}, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
+def _run_rebuttal_audit(args: argparse.Namespace) -> int:
+    from meddraft_ai.validation.rebuttal_forensics import audit_and_export_rebuttal
+
+    try:
+        res = audit_and_export_rebuttal(
+            args.comments,
+            args.responses,
+            baseline_manuscript=args.baseline,
+            revised_manuscript=args.revised,
+            output_dir=args.out_dir,
+        )
+        print(json.dumps({"success": res["passed"], **res}, indent=2, ensure_ascii=False))
+        return 0 if res["passed"] else 1
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 1
+
+
 def _configure_utf8_output() -> None:
     """Prevent UnicodeEncodeError on Windows consoles (image titles can contain emoji)."""
     for stream in (sys.stdout, sys.stderr):
@@ -2130,6 +2361,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_export_grade(args)
     if args.command == "prefinalize-gate":
         return _run_prefinalize_gate(args)
+    if args.command == "pool-meta":
+        return _run_pool_meta(args)
+    if args.command == "analyze-dataset":
+        return _run_analyze_dataset(args)
+    if args.command == "conveyor":
+        return _run_conveyor(args)
+    if args.command == "export-prisma-diagram":
+        return _run_export_prisma_diagram(args)
+    if args.command == "export-checklist":
+        return _run_export_checklist(args)
+    if args.command == "package-submission":
+        return _run_package_submission(args)
+    if args.command == "rebuttal-audit":
+        return _run_rebuttal_audit(args)
 
     if args.command != "refs":
         print(
@@ -2143,7 +2388,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "'check-ledger-math', 'triage-audit', 'validate-forensic-schema', "
                         "'check-observational-forensics', 'check-document-forensics', "
                         "'export-appraisal', 'import-rob2-xlsm', 'compare-appraisal', "
-                        "'export-grade', or 'prefinalize-gate'."
+                        "'export-grade', 'prefinalize-gate', 'pool-meta', 'analyze-dataset', "
+                        "'conveyor', 'export-prisma-diagram', 'export-checklist', "
+                        "'package-submission', or 'rebuttal-audit'."
                     )
                 },
                 indent=2,

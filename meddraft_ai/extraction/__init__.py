@@ -53,6 +53,12 @@ from .template_extractor import (
     save_extracted_studies_meta,
     verify_extracted_cell,
 )
+from .study_bundle import (
+    StudyEvidenceBundle,
+    build_bundled_cached_parse,
+    discover_study_bundles,
+    resolve_open_access_pdfs,
+)
 
 try:
     from .converter import DocumentConverter, ProcessedDocumentBundle
@@ -107,4 +113,8 @@ __all__ = [
     "load_extraction_template",
     "save_extracted_studies_meta",
     "verify_extracted_cell",
+    "StudyEvidenceBundle",
+    "build_bundled_cached_parse",
+    "discover_study_bundles",
+    "resolve_open_access_pdfs",
 ]

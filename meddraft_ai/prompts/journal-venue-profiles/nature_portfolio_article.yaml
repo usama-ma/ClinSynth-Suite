@@ -1,0 +1,23 @@
+profile_id: nature_portfolio_article
+display_name: "Nature Portfolio Research Article"
+citation_style: Vancouver
+abstract_style: unstructured
+abstract_words_max: 200
+manuscript_words_max: 4500
+tables_figures_max: 6
+references_max: 60
+required_sections:
+  - Abstract
+  - Introduction
+  - Results
+  - Discussion
+  - Methods
+  - References
+required_declarations:
+  - funding
+  - competing_interests
+  - ethics_irb
+  - data_availability
+  - code_availability
+  - author_contributions
+notes: "Follows Nature Portfolio article sequence (Introduction -> Results -> Discussion -> Methods) with separate Data Availability and Code Availability statements."

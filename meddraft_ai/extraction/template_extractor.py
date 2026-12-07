@@ -446,21 +446,63 @@ class TemplateExtractorSpecialist:
             cache_hit=parsed.cache_hit,
         )
 
+    def _resolve_parse(
+        self,
+        path: Path,
+        *,
+        study_id: str,
+        include_supplements: bool = False,
+        bundle_dir: Optional[Path | str] = None,
+        force_reparse: bool = False,
+    ) -> CachedPDFParse:
+        if include_supplements:
+            from .study_bundle import build_bundled_cached_parse, discover_study_bundles
+
+            root = Path(bundle_dir) if bundle_dir is not None else path.parent
+            bundles = discover_study_bundles(root)
+            resolved_path = path.resolve()
+            match = None
+            for b in bundles:
+                if b.primary_pdf and b.primary_pdf.resolve() == resolved_path:
+                    match = b
+                    break
+                if b.study_id.lower() == study_id.lower():
+                    match = b
+                    break
+            if match is not None and (match.supplement_paths or match.erratum_paths or match.registry_json is not None):
+                return build_bundled_cached_parse(
+                    match,
+                    parse_cache=self.parse_cache,
+                    parser_fn=self.parser_fn,
+                    force_reparse=force_reparse,
+                )
+        return self.parse_cache.get_or_parse(
+            path,
+            force_reparse=force_reparse,
+            parser_fn=self.parser_fn,
+        )
+
     def extract_pdf(
         self,
         pdf_path: Path | str,
         *,
         study_id: Optional[str] = None,
+        parsed: Optional[CachedPDFParse] = None,
         force_reparse: bool = False,
+        include_supplements: bool = False,
+        bundle_dir: Optional[Path | str] = None,
     ) -> StudyTemplateExtraction:
-        """Synchronously extract template fields from a single PDF via SHA-256 parse cache."""
+        """Synchronously extract template fields from a single PDF (plus optional supplements)."""
         path = Path(pdf_path)
         sid = study_id or path.stem
-        parsed = self.parse_cache.get_or_parse(
-            path,
-            force_reparse=force_reparse,
-            parser_fn=self.parser_fn,
-        )
+        if parsed is None:
+            parsed = self._resolve_parse(
+                path,
+                study_id=sid,
+                include_supplements=include_supplements,
+                bundle_dir=bundle_dir,
+                force_reparse=force_reparse,
+            )
         raw_batch = self.llm.query_structured(
             self._system_prompt,
             self._build_user_prompt(sid, parsed),
@@ -482,15 +524,19 @@ class TemplateExtractorSpecialist:
         study_id: Optional[str] = None,
         parsed: Optional[CachedPDFParse] = None,
         force_reparse: bool = False,
+        include_supplements: bool = False,
+        bundle_dir: Optional[Path | str] = None,
     ) -> StudyTemplateExtraction:
-        """Async extraction over cached Docling IMRaD chunks for bounded batch runs."""
+        """Async extraction over cached Docling IMRaD chunks (plus optional supplements)."""
         path = Path(pdf_path)
         sid = study_id or path.stem
         if parsed is None:
-            parsed = self.parse_cache.get_or_parse(
+            parsed = self._resolve_parse(
                 path,
+                study_id=sid,
+                include_supplements=include_supplements,
+                bundle_dir=bundle_dir,
                 force_reparse=force_reparse,
-                parser_fn=self.parser_fn,
             )
 
         user_prompt = self._build_user_prompt(sid, parsed)
@@ -525,6 +571,8 @@ class TemplateExtractorSpecialist:
         *,
         max_concurrency: Optional[int] = None,
         force_reparse: bool = False,
+        include_supplements: bool = False,
+        bundle_dir: Optional[Path | str] = None,
     ) -> list[StudyTemplateExtraction]:
         """Extract multiple PDFs concurrently under a bounded semaphore.
 
@@ -542,10 +590,12 @@ class TemplateExtractorSpecialist:
 
         prepared: list[tuple[str, Path, CachedPDFParse]] = []
         for sid, path in normalized:
-            parsed = self.parse_cache.get_or_parse(
+            parsed = self._resolve_parse(
                 path,
+                study_id=sid,
+                include_supplements=include_supplements,
+                bundle_dir=bundle_dir,
                 force_reparse=force_reparse,
-                parser_fn=self.parser_fn,
             )
             prepared.append((sid, path, parsed))
 
@@ -563,12 +613,16 @@ class TemplateExtractorSpecialist:
         *,
         max_concurrency: Optional[int] = None,
         force_reparse: bool = False,
+        include_supplements: bool = False,
+        bundle_dir: Optional[Path | str] = None,
     ) -> list[StudyTemplateExtraction]:
         return run_coro_sync(
             self.aextract_batch(
                 items,
                 max_concurrency=max_concurrency,
                 force_reparse=force_reparse,
+                include_supplements=include_supplements,
+                bundle_dir=bundle_dir,
             )
         )
 

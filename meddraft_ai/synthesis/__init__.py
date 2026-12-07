@@ -74,6 +74,19 @@ from .grade_stats import (
     count_thresholds_crossed_by_ci,
     validate_no_deprecated_contextualization_labels,
 )
+from .meta_plots import (
+    plot_forest,
+    plot_funnel,
+)
+from .meta_pooling import (
+    MetaOutcomeSpec,
+    PooledMetaResult,
+    StudyEffectInput,
+    StudyPooledRow,
+    SubgroupPooledResult,
+    pool_meta_outcome,
+    run_project_meta_pooling,
+)
 from .observational_stats import (
     ADJUSTED_RATIO_MEASURES,
     DIFFERENCE_MEASURES,
@@ -91,6 +104,7 @@ from .observational_stats import (
     render_stats_markdown,
     validate_observational_stats,
 )
+from .sap_analyzer import run_sap_analysis
 
 __all__ = [
     "CCAAnalysisResult",
@@ -164,14 +178,24 @@ __all__ = [
     "RATIO_MEASURES",
     "VIF_ERROR_THRESHOLD",
     "VIF_WARN_THRESHOLD",
+    "MetaOutcomeSpec",
     "ObservationalStatsReport",
+    "PooledMetaResult",
     "StatsFinding",
+    "StudyEffectInput",
+    "StudyPooledRow",
+    "SubgroupPooledResult",
     "detect_reference_flips",
     "export_observational_tables",
     "format_p_value",
     "format_regression_markdown",
     "format_table1_markdown",
     "load_stats_json",
+    "plot_forest",
+    "plot_funnel",
+    "pool_meta_outcome",
     "render_stats_markdown",
+    "run_project_meta_pooling",
+    "run_sap_analysis",
     "validate_observational_stats",
 ]
